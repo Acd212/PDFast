@@ -25,9 +25,11 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.window.OnBackInvokedDispatcher
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.WebView
@@ -39,7 +41,6 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
-import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
@@ -138,7 +139,6 @@ class MainActivity : Activity() {
     private lateinit var previousButton: ImageButton
     private lateinit var nextButton: ImageButton
     private lateinit var pageIndicator: TextView
-    private lateinit var fitModeButton: Button
     private lateinit var fullscreenButton: ImageButton
     private lateinit var readerOptionsButton: ImageButton
     private lateinit var openAnotherButton: ImageButton
@@ -147,12 +147,18 @@ class MainActivity : Activity() {
     // Modo continuo: tira de páginas en un ScrollView con carga bajo demanda.
     // Solo hay UNA petición de página en vuelo: el controlador invalida la
     // anterior con cada requestPage, así que se piden de una en una.
+    private lateinit var continuousHScroll: PinchHorizontalScrollView
     private lateinit var continuousScroll: ScrollView
     private lateinit var continuousPages: LinearLayout
     private val continuousViews = mutableListOf<ImageView>()
     private var continuousAspects = FloatArray(0)
     private val continuousPending = ArrayDeque<Int>()
     private var continuousInFlight = -1
+    // Zoom con pinch en la tira continua (1x-4x): ensancha las páginas y el
+    // ScrollView, y el HorizontalScrollView permite moverse en horizontal.
+    private lateinit var continuousScaleDetector: ScaleGestureDetector
+    private var continuousZoom = 1f
+    private var continuousContentWidth = 0
 
     // Lector EPUB: se muestra en un WebView y se navega por capítulos del
     // spine. lastPage se reutiliza como capítulo recordado.
@@ -231,16 +237,38 @@ class MainActivity : Activity() {
         previousButton = findViewById(R.id.previousButton)
         nextButton = findViewById(R.id.nextButton)
         pageIndicator = findViewById(R.id.pageIndicator)
-        fitModeButton = findViewById(R.id.fitModeButton)
         fullscreenButton = findViewById(R.id.fullscreenButton)
         readerOptionsButton = findViewById(R.id.readerOptionsButton)
         openAnotherButton = findViewById(R.id.openAnotherButton)
         libraryAddButton = findViewById(R.id.libraryAddButton)
+        continuousHScroll = findViewById(R.id.continuousHScroll)
         continuousScroll = findViewById(R.id.continuousScroll)
         continuousPages = findViewById(R.id.continuousPages)
         continuousScroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
             onContinuousScroll(scrollY)
         }
+        continuousScaleDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val newZoom = (continuousZoom * detector.scaleFactor)
+                        .coerceIn(1f, MAX_CONTINUOUS_ZOOM)
+                    if (Math.abs(newZoom - continuousZoom) > 0.01f) {
+                        continuousZoom = newZoom
+                        applyContinuousZoom()
+                    }
+                    return true
+                }
+
+                override fun onScaleEnd(detector: ScaleGestureDetector) {
+                    // Al soltar, recargar nítido al nuevo ancho.
+                    rerenderContinuousWindow()
+                }
+            }
+        )
+        // La vista alimenta el detector con todos los eventos y consume el
+        // gesto solo mientras hay pinch (ver PinchHorizontalScrollView).
+        continuousHScroll.scaleDetector = continuousScaleDetector
         epubWebView = findViewById(R.id.epubWebView)
         epubWebView.settings.apply {
             // EPUB local de confianza: sin JavaScript y solo acceso a archivos.
@@ -278,12 +306,6 @@ class MainActivity : Activity() {
         libraryExecutor = Executors.newSingleThreadExecutor()
         libraryAdapter = LibraryAdapter()
         libraryList.adapter = libraryAdapter
-        libraryList.setOnItemClickListener { _, _, position, _ ->
-            onLibraryItemClick(position)
-        }
-        libraryList.setOnItemLongClickListener { _, _, position, _ ->
-            onLibraryItemLongClick(position)
-        }
 
         libraryAddButton.setOnClickListener { showAddDocumentOptions() }
         openAnotherButton.setOnClickListener { closeDocument() }
@@ -294,7 +316,6 @@ class MainActivity : Activity() {
         previousButton.setOnClickListener { goToPage(currentPage - 1) }
         nextButton.setOnClickListener { goToPage(currentPage + 1) }
         pageIndicator.setOnClickListener { showGoToPageDialog() }
-        fitModeButton.setOnClickListener { view -> showFitModeMenu(view) }
         fullscreenButton.setOnClickListener { toggleFullscreenReading() }
         updateFullscreenButton()
         // Las acciones del lector (favorito, orientación, deslizamiento,
@@ -343,7 +364,14 @@ class MainActivity : Activity() {
 
         // Modo de ajuste guardado, aplicado antes de abrir cualquier documento.
         pageView.setFitMode(fitModeFromPrefs())
-        updateFitModeButton()
+
+        // Predictive back (Android 13+): registrar el callback propio hace
+        // que atrás pase por handleBack en vez de cerrar la actividad.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT
+            ) { handleBack() }
+        }
 
         // Al arrancar siempre se muestra la biblioteca (EMPTY): ya no se
         // reabre el último PDF automáticamente. El escaneo va en segundo plano.
@@ -538,7 +566,6 @@ class MainActivity : Activity() {
                 // hace setBitmap(reset=true) y reaplica el zoom restaurado
                 // sobre la escala base de este modo.
                 pageView.setFitMode(fitModeFromPrefs())
-                updateFitModeButton()
                 currentPage = restorePage.coerceIn(0, controller.pageCount - 1)
                 prefs.lastPage = currentPage
                 prefs.lastZoom = restoreZoom.coerceIn(Prefs.MIN_ZOOM, Prefs.MAX_ZOOM)
@@ -789,13 +816,18 @@ class MainActivity : Activity() {
     }
 
     private fun updatePageIndicatorAndButtons() {
+        // En pantallas estrechas (móviles) el texto largo se parte en dos
+        // líneas y se recorta: se usa un formato compacto y letra menor.
+        val narrow = resources.displayMetrics.widthPixels /
+            resources.displayMetrics.density < NARROW_BAR_WIDTH_DP
+        pageIndicator.textSize = if (narrow) 12f else 14f
         val book = epubBook
         if (book != null) {
             val count = book.chapters.size
-            pageIndicator.text = if (count > 0) {
-                getString(R.string.chapter_of, epubChapterIndex + 1, count)
-            } else {
-                getString(R.string.page_placeholder)
+            pageIndicator.text = when {
+                count <= 0 -> getString(R.string.page_placeholder)
+                narrow -> getString(R.string.chapter_of_compact, epubChapterIndex + 1, count)
+                else -> getString(R.string.chapter_of, epubChapterIndex + 1, count)
             }
             previousButton.isEnabled = epubChapterIndex > 0
             nextButton.isEnabled = epubChapterIndex < count - 1
@@ -804,7 +836,7 @@ class MainActivity : Activity() {
         if (controller.pageCount > 0) {
             // Con ▾: el indicador es pulsable (saltador de páginas).
             pageIndicator.text = getString(
-                R.string.go_to_page_short,
+                if (narrow) R.string.go_to_page_compact else R.string.go_to_page_short,
                 currentPage + 1,
                 controller.pageCount
             )
@@ -1460,12 +1492,6 @@ class MainActivity : Activity() {
      * Tocar una fila de la lista: solo las filas Pdf abren (las Grid de
      * tarjetas llaman directamente a [openLibraryItem] desde cada celda).
      */
-    private fun onLibraryItemClick(position: Int) {
-        val row = libraryRows.getOrNull(position) ?: return
-        val item = (row as? LibraryRow.Pdf)?.item ?: return
-        openLibraryItem(item)
-    }
-
     /** Abrir un PDF de la biblioteca; si sigue siendo el último, restaurar página/zoom. */
     private fun openLibraryItem(item: LibraryItem) {
         val uriString = item.uri ?: return
@@ -1482,17 +1508,6 @@ class MainActivity : Activity() {
             isAutomaticReopen = false,
             displayName = item.title
         )
-    }
-
-    /**
-     * Pulsación larga: en Recientes pregunta por quitar de recientes; en una
-     * carpeta pregunta por quitar la carpeta entera de la biblioteca.
-     * Devuelve true si la pulsación quedó consumida.
-     */
-    private fun onLibraryItemLongClick(position: Int): Boolean {
-        val row = libraryRows.getOrNull(position) ?: return false
-        val item = (row as? LibraryRow.Pdf)?.item ?: return false
-        return onLibraryPdfLongClick(item)
     }
 
     /**
@@ -1621,6 +1636,19 @@ class MainActivity : Activity() {
                     R.drawable.ic_view_continuous
                 }
             ) { toggleReadingViewMode() },
+            MenuOption(
+                getString(
+                    R.string.fit_mode_row,
+                    getString(
+                        when (pageView.getFitMode()) {
+                            PdfPageView.FitMode.WIDTH -> R.string.fit_mode_width
+                            PdfPageView.FitMode.PAGE -> R.string.fit_mode_page
+                            PdfPageView.FitMode.HEIGHT -> R.string.fit_mode_height
+                        }
+                    )
+                ),
+                R.drawable.ic_view_page
+            ) { showFitModeDialog() },
             MenuOption(getString(R.string.share_file), R.drawable.ic_share) {
                 shareDocument(uri, name)
             }
@@ -1686,14 +1714,14 @@ class MainActivity : Activity() {
             epubWebView.visibility = if (epub) View.VISIBLE else View.GONE
         }
         val continuous = isContinuousMode() && state == State.READING && !epub
-        continuousScroll.visibility = if (continuous) View.VISIBLE else View.GONE
+        continuousHScroll.visibility = if (continuous) View.VISIBLE else View.GONE
         pageView.visibility = if (continuous || epub) View.GONE else View.VISIBLE
-        fitModeButton.visibility = if (continuous || epub) View.GONE else View.VISIBLE
         if (!continuous) {
             continuousPages.removeAllViews()
             continuousViews.clear()
             continuousPending.clear()
             continuousInFlight = -1
+            continuousZoom = 1f
         }
     }
 
@@ -1710,7 +1738,8 @@ class MainActivity : Activity() {
         val count = controller.pageCount
         continuousAspects = FloatArray(count)
         if (count <= 0) return
-        val width = computeTargetWidthPx()
+        val width = (computeTargetWidthPx() * continuousZoom).toInt()
+        continuousContentWidth = width
         val provisionalHeight = (width * DEFAULT_PAGE_ASPECT).toInt().coerceAtLeast(1)
         for (i in 0 until count) {
             val image = ImageView(this)
@@ -1724,6 +1753,12 @@ class MainActivity : Activity() {
             image.setOnClickListener { toggleControlsVisibility() }
             continuousPages.addView(image)
             continuousViews.add(image)
+        }
+        continuousScroll.layoutParams = continuousScroll.layoutParams.apply {
+            this.width = width
+        }
+        continuousPages.layoutParams = continuousPages.layoutParams.apply {
+            this.width = width
         }
         continuousScroll.scrollTo(0, 0)
         continuousScroll.post {
@@ -1791,7 +1826,7 @@ class MainActivity : Activity() {
             if (!controller.isOpen || index < 0 || index >= controller.pageCount) continue
             if (continuousViews.getOrNull(index)?.drawable != null) continue
             continuousInFlight = index
-            controller.requestPage(index, computeTargetWidthPx()) { bitmap ->
+            controller.requestPage(index, continuousRenderWidth()) { bitmap ->
                 continuousInFlight = -1
                 if (state == State.READING && isContinuousMode()) {
                     if (bitmap != null) applyContinuousBitmap(index, bitmap)
@@ -1810,7 +1845,7 @@ class MainActivity : Activity() {
         continuousAspects[index] = aspect
         val params = image.layoutParams
         val oldHeight = params.height
-        val newHeight = (continuousPages.width * aspect).toInt().coerceAtLeast(1)
+        val newHeight = (continuousContentWidth * aspect).toInt().coerceAtLeast(1)
         params.height = newHeight
         image.layoutParams = params
         // Si la página cargada queda por encima de la visible, su cambio de
@@ -1819,6 +1854,53 @@ class MainActivity : Activity() {
             continuousScroll.scrollTo(0, continuousScroll.scrollY + (newHeight - oldHeight))
         }
     }
+
+    /**
+     * Aplica el zoom de la tira continua: ensancha el ScrollView y todas las
+     * páginas, escala sus altos según el aspecto conocido y conserva la
+     * posición relativa de lectura.
+     */
+    private fun applyContinuousZoom() {
+        if (continuousViews.isEmpty()) return
+        val oldWidth = continuousContentWidth
+        val width = (computeTargetWidthPx() * continuousZoom).toInt()
+        continuousContentWidth = width
+        continuousScroll.layoutParams = continuousScroll.layoutParams.apply {
+            this.width = width
+        }
+        continuousPages.layoutParams = continuousPages.layoutParams.apply {
+            this.width = width
+        }
+        for (i in continuousViews.indices) {
+            val image = continuousViews[i]
+            val aspect = continuousAspects.getOrElse(i) { DEFAULT_PAGE_ASPECT }
+                .takeIf { it > 0f } ?: DEFAULT_PAGE_ASPECT
+            image.layoutParams = image.layoutParams.apply {
+                this.width = width
+                height = (width * aspect).toInt().coerceAtLeast(1)
+            }
+        }
+        continuousScroll.requestLayout()
+        if (oldWidth > 0) {
+            // Al escalar los altos proporcionalmente, mantener la posición.
+            val target = (continuousScroll.scrollY * width.toFloat() / oldWidth).toInt()
+            continuousScroll.post { continuousScroll.scrollTo(0, target) }
+        }
+    }
+
+    /** Descarta los bitmaps actuales y recarga la ventana al ancho actual. */
+    private fun rerenderContinuousWindow() {
+        if (state != State.READING || !isContinuousMode()) return
+        for (image in continuousViews) {
+            image.setImageDrawable(null)
+        }
+        continuousPending.clear()
+        ensureContinuousWindow(currentPage)
+    }
+
+    /** Ancho de render de la tira: el de la pantalla por el zoom, acotado. */
+    private fun continuousRenderWidth(): Int =
+        (computeTargetWidthPx() * continuousZoom).toInt().coerceIn(1, MAX_RENDER_WIDTH_PX)
 
     /** Alterna entre una página y continuo desde el menú del lector. */
     private fun toggleReadingViewMode() {
@@ -2052,6 +2134,13 @@ class MainActivity : Activity() {
                     // listener: pulsar la estrella no abre el PDF.
                     favoriteView.setOnClickListener {
                         item.uri?.let { uri -> toggleFavorite(uri, item.title) }
+                    }
+                    // El clic va en la propia fila: con un hijo pulsable
+                    // (la estrella) ListView deja de entregar el clic del item.
+                    rowView.setOnClickListener { openLibraryItem(item) }
+                    rowView.setOnLongClickListener {
+                        onLibraryPdfLongClick(item)
+                        true
                     }
                     rowView
                 }
@@ -2338,65 +2427,34 @@ class MainActivity : Activity() {
         else -> PdfPageView.FitMode.WIDTH
     }
 
-    // Etiqueta corta del modo actual en el botón; la descripción accesible
-    // lleva el nombre completo del modo.
-    private fun updateFitModeButton() {
-        val labels = when (pageView.getFitMode()) {
-            PdfPageView.FitMode.WIDTH -> R.string.fit_mode_width_short to R.string.fit_mode_width
-            PdfPageView.FitMode.PAGE -> R.string.fit_mode_page_short to R.string.fit_mode_page
-            PdfPageView.FitMode.HEIGHT -> R.string.fit_mode_height_short to R.string.fit_mode_height
-        }
-        fitModeButton.text = getString(labels.first)
-        fitModeButton.contentDescription =
-            getString(R.string.fit_mode_description, getString(labels.second))
-    }
-
     // Aplica un modo elegido: la vista baja el zoom a 1, se persiste el modo
     // y también el zoom resultante (setFitMode no avisa como un gesto de zoom).
     private fun applyFitMode(mode: PdfPageView.FitMode) {
         pageView.setFitMode(mode)
         prefs.lastFitMode = mode.name
         prefs.lastZoom = pageView.getZoom()
-        updateFitModeButton()
     }
 
-    /** PopupMenu (framework) con las tres opciones; marca la activa. */
-    private fun showFitModeMenu(anchor: View) {
-        val popup = PopupMenu(this, anchor)
-        val menu = popup.menu
-        val currentMode = pageView.getFitMode()
-
-        menu.add(0, MENU_ITEM_FIT_WIDTH, 0, getString(R.string.fit_mode_width)).apply {
-            isCheckable = true
-            isChecked = currentMode == PdfPageView.FitMode.WIDTH
-        }
-        menu.add(0, MENU_ITEM_FIT_PAGE, 0, getString(R.string.fit_mode_page)).apply {
-            isCheckable = true
-            isChecked = currentMode == PdfPageView.FitMode.PAGE
-        }
-        menu.add(0, MENU_ITEM_FIT_HEIGHT, 0, getString(R.string.fit_mode_height)).apply {
-            isCheckable = true
-            isChecked = currentMode == PdfPageView.FitMode.HEIGHT
-        }
-
-        popup.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
-                MENU_ITEM_FIT_WIDTH -> {
-                    applyFitMode(PdfPageView.FitMode.WIDTH)
-                    true
-                }
-                MENU_ITEM_FIT_PAGE -> {
-                    applyFitMode(PdfPageView.FitMode.PAGE)
-                    true
-                }
-                MENU_ITEM_FIT_HEIGHT -> {
-                    applyFitMode(PdfPageView.FitMode.HEIGHT)
-                    true
-                }
-                else -> false
+    /** Diálogo con los tres modos de ajuste; marca el activo. */
+    private fun showFitModeDialog() {
+        val modes = arrayOf(
+            PdfPageView.FitMode.WIDTH,
+            PdfPageView.FitMode.PAGE,
+            PdfPageView.FitMode.HEIGHT
+        )
+        val labels = arrayOf(
+            getString(R.string.fit_mode_width),
+            getString(R.string.fit_mode_page),
+            getString(R.string.fit_mode_height)
+        )
+        AlertDialog.Builder(this)
+            .setTitle(R.string.fit_mode_menu)
+            .setSingleChoiceItems(labels, modes.indexOf(pageView.getFitMode())) { dialog, which ->
+                dialog.dismiss()
+                applyFitMode(modes[which])
             }
-        }
-        popup.show()
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     // ------------------------------------------------------------------
@@ -2539,12 +2597,19 @@ class MainActivity : Activity() {
 
     @Deprecated("El framework sigue admitiendo onBackPressed en Activity")
     override fun onBackPressed() {
+        handleBack()
+    }
+
+    /**
+     * Una sola ruta para atrás, venga del onBackPressed clásico o del
+     * callback de predictive back (Android 13+): en lectura (o tras un
+     * fallo de apertura) vuelve a la biblioteca; en la biblioteca sale.
+     */
+    private fun handleBack() {
         if (state == State.READING || state == State.ERROR) {
-            // En lectura (o tras un fallo de apertura), atrás vuelve a la
-            // biblioteca en vez de salir de la app.
             closeDocument()
         } else {
-            super.onBackPressed()
+            finish()
         }
     }
 
@@ -2554,11 +2619,6 @@ class MainActivity : Activity() {
 
         // Tope de ancho de render: limita la RAM aunque la pantalla sea grande.
         private const val MAX_RENDER_WIDTH_PX = 1600
-
-        // Ids internos de las opciones del PopupMenu de modo de ajuste.
-        private const val MENU_ITEM_FIT_WIDTH = 2001
-        private const val MENU_ITEM_FIT_PAGE = 2002
-        private const val MENU_ITEM_FIT_HEIGHT = 2003
 
         // Altura estimada de la barra si aún no se ha medido (ver layout).
         private const val BOTTOM_BAR_FALLBACK_HEIGHT_DP = 64f
@@ -2579,9 +2639,16 @@ class MainActivity : Activity() {
         // Ancho de render de las miniaturas de portada (px).
         private const val THUMBNAIL_TARGET_WIDTH_PX = 240
 
+        // A partir de este ancho (dp) la barra usa textos compactos.
+        private const val NARROW_BAR_WIDTH_DP = 420f
+
         // Modo continuo: páginas cargadas a cada lado y aspecto provisional
         // (alto/ancho) de una página A4 mientras no se conoce el real.
         private const val CONTINUOUS_WINDOW = 2
+
+        // Zoom máximo de la tira continua (el texto del PDF ya es vectorial
+        // al render, pero el ancho de render está acotado por memoria).
+        private const val MAX_CONTINUOUS_ZOOM = 4f
         private const val DEFAULT_PAGE_ASPECT = 1.4f
     }
 }

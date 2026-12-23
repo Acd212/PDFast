@@ -26,9 +26,10 @@
         android:visibility="gone" />
 
     <!-- Modo continuo: tira vertical de paginas renderizadas bajo demanda
-         (solo visible en lectura cuando el modo de vista es Continuo). -->
-    <ScrollView
-        android:id="@+id/continuousScroll"
+         (solo visible en lectura cuando el modo de vista es Continuo).
+         El HorizontalScrollView exterior permite paneo lateral al hacer zoom. -->
+    <org.pdfast.PinchHorizontalScrollView
+        android:id="@+id/continuousHScroll"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:background="@color/bg_deep"
@@ -36,12 +37,20 @@
         android:scrollbars="none"
         android:visibility="gone">
 
-        <LinearLayout
-            android:id="@+id/continuousPages"
+        <ScrollView
+            android:id="@+id/continuousScroll"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical" />
-    </ScrollView>
+            android:layout_height="match_parent"
+            android:fillViewport="true"
+            android:scrollbars="none">
+
+            <LinearLayout
+                android:id="@+id/continuousPages"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+        </ScrollView>
+    </org.pdfast.PinchHorizontalScrollView>
 
     <!-- Estado EMPTY = biblioteca: cabecera con acciones y lista de PDFs.
          Los botones de cabecera siempre visibles, tambien en estado vacio. -->
@@ -337,6 +346,9 @@
             android:paddingTop="8dp"
             android:paddingEnd="6dp"
             android:paddingBottom="8dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:singleLine="true"
             android:text="@string/go_to_page_placeholder"
             android:textColor="@color/accent"
             android:textSize="14sp" />
@@ -351,26 +363,6 @@
             android:padding="12dp"
             android:src="@drawable/ic_chevron_right"
             android:tint="@color/selector_icon" />
-
-        <!-- Modo de ajuste: texto corto del modo actual + ▾; elige en un PopupMenu -->
-        <Button
-            android:id="@+id/fitModeButton"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="2dp"
-            android:background="@drawable/bg_pill"
-            android:contentDescription="@string/fit_mode_button_description"
-            android:fontFamily="sans-serif-medium"
-            android:minHeight="48dp"
-            android:minWidth="0dp"
-            android:paddingStart="8dp"
-            android:paddingTop="8dp"
-            android:paddingEnd="8dp"
-            android:paddingBottom="8dp"
-            android:text="@string/fit_mode_width_short"
-            android:textAllCaps="false"
-            android:textColor="@color/accent"
-            android:textSize="14sp" />
 
         <ImageButton
             android:id="@+id/fullscreenButton"

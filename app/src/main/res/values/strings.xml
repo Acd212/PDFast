@@ -17,6 +17,8 @@
     <string name="fit_mode_width">Ajustar al ancho</string>
     <string name="fit_mode_page">Ajustar a la página</string>
     <string name="fit_mode_height">Ajustar a la altura</string>
+    <string name="fit_mode_menu">Modo de ajuste</string>
+    <string name="fit_mode_row">Modo de ajuste: %1$s</string>
     <string name="fit_mode_width_short">Ancho ▾</string>
     <string name="fit_mode_page_short">Página ▾</string>
     <string name="fit_mode_height_short">Alto ▾</string>
@@ -48,6 +50,7 @@
     <string name="go_to_page">Ir a la página</string>
     <string name="go_to_page_short">Página %1$d de %2$d ▾</string>
     <string name="go_to_page_placeholder">Página – de – ▾</string>
+    <string name="go_to_page_compact">%1$d/%2$d</string>
     <string name="go_to_page_description">Ir a una página</string>
     <string name="go_to_page_hint">1–%1$d</string>
     <string name="go_to_page_confirm">Ir</string>
@@ -97,6 +100,7 @@
     <string name="view_mode_page">Una página</string>
     <string name="view_mode_continuous">Continuo</string>
     <string name="chapter_of">Capítulo %1$d de %2$d ▾</string>
+    <string name="chapter_of_compact">Cap. %1$d/%2$d</string>
     <string name="epub_toc">Índice</string>
     <string name="library_add_actions">Añadir a la biblioteca</string>
     <!-- Actualización desde GitHub -->

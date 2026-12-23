@@ -685,7 +685,12 @@ class PdfDocumentController(
 
     /** Recicla todos los bitmaps de la caché. El llamante ya limpió la vista. */
     private fun recycleCacheBitmaps() {
+        // Vaciar ANTES de reciclar: LruCache recalcula sizeOf al vaciarse y un
+        // bitmap ya reciclado puede reportar otro tamaño, lo que lanza
+        // IllegalStateException ("sizeOf() is reporting inconsistent
+        // results") en Android 14.
         val snapshot = cache.snapshot()
+        cache.evictAll()
         for (bitmap in snapshot.values) {
             if (!bitmap.isRecycled) {
                 try {
@@ -695,7 +700,6 @@ class PdfDocumentController(
                 }
             }
         }
-        cache.evictAll()
     }
 
     /** Ancho efectivo de render: objetivo acotado para no crear bitmaps enormes. */

@@ -421,13 +421,15 @@ class ComicDocumentController(context: Context) : PageSource {
 
     /** Recicla todos los bitmaps de la caché. El llamante ya limpió la vista. */
     private fun recycleCacheBitmaps() {
+        // Vaciar antes de reciclar (ver PdfDocumentController): LruCache
+        // recalcula sizeOf y un bitmap reciclado puede dar otro tamaño.
         val snapshot = cache.snapshot()
+        cache.evictAll()
         for (bitmap in snapshot.values) {
             if (!bitmap.isRecycled) {
                 runCatching { bitmap.recycle() }
             }
         }
-        cache.evictAll()
     }
 
     private fun cacheSizeBytes(): Int {
