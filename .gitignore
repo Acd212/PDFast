@@ -9,6 +9,9 @@ local.properties
 # Documentación local con rutas de la máquina
 INSTRUCCIONES.md
 
+# Icono fuente (solo local): los recursos generados viven en res/mipmap
+icono.jpg
+
 # IDE
 *.iml
 .idea/

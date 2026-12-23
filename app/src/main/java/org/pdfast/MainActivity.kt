@@ -159,6 +159,20 @@ class MainActivity : Activity() {
     private lateinit var continuousScaleDetector: ScaleGestureDetector
     private var continuousZoom = 1f
     private var continuousContentWidth = 0
+    // Páginas de la ventana que deben re-renderizarse al ancho nuevo tras
+    // un pinch: se mantienen visibles (con el bitmap viejo escalado) hasta
+    // que llega el render nuevo, sin vaciar la tira (eso parpadeaba).
+    private val continuousStale = HashSet<Int>()
+    // Coalescencia del zoom: los eventos de pinch llegan varios por frame;
+    // aplicar layoutParams a todas las páginas en cada uno temblaba.
+    private var continuousZoomApplyPosted = false
+    // Ancla para conservar la posición de lectura durante el pinch.
+    private var continuousZoomStartScrollY = 0
+    private var continuousZoomStartWidth = 0
+    private var continuousZoomFocusY = 0f
+    // Scroll a aplicar cuando la tira ya se ha medido con los altos del zoom
+    // (aplicarlo antes lo recortaría contra el alto viejo).
+    private var pendingContinuousScrollTarget = -1
 
     // Lector EPUB: se muestra en un WebView y se navega por capítulos del
     // spine. lastPage se reutiliza como capítulo recordado.
@@ -220,9 +234,13 @@ class MainActivity : Activity() {
         // Pantalla encendida mientras se lee.
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
+        // Tema (oscuro/claro + acento) antes de inflar: los ?attr/pdf... de
+        // layouts y drawables se resuelven con él.
+        prefs = Prefs(this)
+        applyThemeFromPrefs()
+
         setContentView(R.layout.activity_main)
 
-        prefs = Prefs(this)
         pdfController = PdfDocumentController(contentResolver)
         comicController = ComicDocumentController(this)
         controller = pdfController
@@ -247,21 +265,45 @@ class MainActivity : Activity() {
         continuousScroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
             onContinuousScroll(scrollY)
         }
+        // El scroll pendiente del zoom se aplica cuando la tira ya está
+        // medida con los altos nuevos; antes se recortaría contra el alto
+        // viejo y la posición de lectura se perdería.
+        continuousPages.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            val target = pendingContinuousScrollTarget
+            if (target >= 0) {
+                pendingContinuousScrollTarget = -1
+                continuousScroll.scrollTo(0, target)
+            }
+        }
         continuousScaleDetector = ScaleGestureDetector(
             this,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                    // Guardar el ancla de la posición de lectura: durante el
+                    // pinch los altos escalan proporcionalmente al ancho.
+                    continuousZoomStartScrollY = continuousScroll.scrollY
+                    continuousZoomStartWidth = continuousContentWidth
+                    continuousZoomFocusY = detector.focusY
+                    return true
+                }
+
                 override fun onScale(detector: ScaleGestureDetector): Boolean {
                     val newZoom = (continuousZoom * detector.scaleFactor)
-                        .coerceIn(1f, MAX_CONTINUOUS_ZOOM)
+                        .coerceIn(MIN_CONTINUOUS_ZOOM, MAX_CONTINUOUS_ZOOM)
                     if (Math.abs(newZoom - continuousZoom) > 0.01f) {
                         continuousZoom = newZoom
-                        applyContinuousZoom()
+                        scheduleContinuousZoom()
                     }
                     return true
                 }
 
                 override fun onScaleEnd(detector: ScaleGestureDetector) {
-                    // Al soltar, recargar nítido al nuevo ancho.
+                    // Aplicar el último zoom y recargar nítido al nuevo ancho
+                    // sin borrar lo visible (las páginas se sustituyen cuando
+                    // llega cada render nuevo). Los altos se normalizan al
+                    // aspecto conocido: durante el pinch no se tocaron.
+                    applyContinuousZoom()
+                    reapplyContinuousHeights()
                     rerenderContinuousWindow()
                 }
             }
@@ -378,6 +420,113 @@ class MainActivity : Activity() {
         setState(State.EMPTY)
         rebuildLibraryItems()
         refreshLibrary()
+    }
+
+    // ------------------------------------------------------------------
+    // Tema (oscuro/claro y color de acento)
+    // ------------------------------------------------------------------
+
+    /**
+     * Aplica el tema base y el acento guardados. Debe llamarse en onCreate
+     * ANTES de setContentView: layouts y drawables usan ?attr/pdf... y se
+     * resuelven con este tema al inflarse.
+     */
+    private fun applyThemeFromPrefs() {
+        val light = prefs.themeMode == Prefs.THEME_LIGHT
+        setTheme(if (light) R.style.AppTheme_Light else R.style.AppTheme)
+        // applyStyle (API 23, minSdk) superpone la paleta de acento al base.
+        theme.applyStyle(accentOverlayRes(prefs.accentColor), true)
+        if (light) {
+            // En claro, el acento como texto/icono se oscurece para leerse.
+            theme.applyStyle(accentLightOverlayRes(prefs.accentColor), true)
+        }
+        // El decorado pudo crearse antes con el tema del manifiesto (oscuro):
+        // fijar la barra de estado del tema elegido.
+        window.statusBarColor = if (light) {
+            themeColor(R.attr.pdfBackground)
+        } else {
+            themeColor(R.attr.pdfBackgroundDeep)
+        }
+    }
+
+    private fun accentOverlayRes(accent: String): Int = when (accent) {
+        Prefs.ACCENT_BLUE -> R.style.Accent_Blue
+        Prefs.ACCENT_GREEN -> R.style.Accent_Green
+        Prefs.ACCENT_ROSE -> R.style.Accent_Rose
+        Prefs.ACCENT_VIOLET -> R.style.Accent_Violet
+        Prefs.ACCENT_TEAL -> R.style.Accent_Teal
+        else -> R.style.Accent_Amber
+    }
+
+    private fun accentLightOverlayRes(accent: String): Int = when (accent) {
+        Prefs.ACCENT_BLUE -> R.style.Accent_Blue_Light
+        Prefs.ACCENT_GREEN -> R.style.Accent_Green_Light
+        Prefs.ACCENT_ROSE -> R.style.Accent_Rose_Light
+        Prefs.ACCENT_VIOLET -> R.style.Accent_Violet_Light
+        Prefs.ACCENT_TEAL -> R.style.Accent_Teal_Light
+        else -> R.style.Accent_Amber_Light
+    }
+
+    /** Nombre visible (traducido) de un acento guardado. */
+    private fun accentLabel(accent: String): String = getString(
+        when (accent) {
+            Prefs.ACCENT_BLUE -> R.string.accent_blue
+            Prefs.ACCENT_GREEN -> R.string.accent_green
+            Prefs.ACCENT_ROSE -> R.string.accent_rose
+            Prefs.ACCENT_VIOLET -> R.string.accent_violet
+            Prefs.ACCENT_TEAL -> R.string.accent_teal
+            else -> R.string.accent_amber
+        }
+    )
+
+    /** Color resuelto del tema actual para un atributo ?attr/pdf... */
+    private fun themeColor(attrRes: Int): Int {
+        val typed = obtainStyledAttributes(intArrayOf(attrRes))
+        return try {
+            typed.getColor(0, 0)
+        } finally {
+            typed.recycle()
+        }
+    }
+
+    /** Selector de tema oscuro/claro: guarda y recrea para reaplicarlo. */
+    private fun showThemeDialog() {
+        val modes = arrayOf(Prefs.THEME_DARK, Prefs.THEME_LIGHT)
+        val labels = arrayOf(
+            getString(R.string.settings_theme_dark),
+            getString(R.string.settings_theme_light)
+        )
+        AlertDialog.Builder(this)
+            .setTitle(R.string.settings_theme_title)
+            .setSingleChoiceItems(labels, modes.indexOf(prefs.themeMode)) { dialog, which ->
+                dialog.dismiss()
+                if (modes[which] != prefs.themeMode) {
+                    prefs.themeMode = modes[which]
+                    recreate()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /** Selector de acento: guarda y recrea para reaplicarlo. */
+    private fun showAccentDialog() {
+        val labels = Prefs.ACCENT_COLORS.map { accentLabel(it) }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.settings_accent_title)
+            .setSingleChoiceItems(
+                labels,
+                Prefs.ACCENT_COLORS.indexOf(prefs.accentColor)
+            ) { dialog, which ->
+                dialog.dismiss()
+                val chosen = Prefs.ACCENT_COLORS[which]
+                if (chosen != prefs.accentColor) {
+                    prefs.accentColor = chosen
+                    recreate()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     // ------------------------------------------------------------------
@@ -1162,6 +1311,23 @@ class MainActivity : Activity() {
                     ),
                     if (cards) R.drawable.ic_view_continuous else R.drawable.ic_view_page
                 ) { showViewModeDialog() },
+                MenuOption(
+                    getString(
+                        R.string.settings_theme_row,
+                        getString(
+                            if (prefs.themeMode == Prefs.THEME_LIGHT) {
+                                R.string.settings_theme_light
+                            } else {
+                                R.string.settings_theme_dark
+                            }
+                        )
+                    ),
+                    R.drawable.ic_theme
+                ) { showThemeDialog() },
+                MenuOption(
+                    getString(R.string.settings_accent_row, accentLabel(prefs.accentColor)),
+                    R.drawable.ic_palette
+                ) { showAccentDialog() },
                 MenuOption(getString(R.string.check_updates), R.drawable.ic_update) {
                     checkForUpdates(manual = true)
                 }
@@ -1672,14 +1838,14 @@ class MainActivity : Activity() {
                 val icon = view.findViewById<ImageView>(R.id.menuOptionIcon)
                 icon.setImageResource(option.iconRes)
                 icon.imageTintList = ColorStateList.valueOf(
-                    resources.getColor(
-                        if (option.danger) R.color.danger else R.color.text_secondary
+                    themeColor(
+                        if (option.danger) R.attr.pdfDanger else R.attr.pdfTextSecondary
                     )
                 )
                 val text = view.findViewById<TextView>(R.id.menuOptionText)
                 text.text = option.label
                 if (option.danger) {
-                    text.setTextColor(resources.getColor(R.color.danger))
+                    text.setTextColor(themeColor(R.attr.pdfDanger))
                 }
                 return view
             }
@@ -1720,6 +1886,7 @@ class MainActivity : Activity() {
             continuousPages.removeAllViews()
             continuousViews.clear()
             continuousPending.clear()
+            continuousStale.clear()
             continuousInFlight = -1
             continuousZoom = 1f
         }
@@ -1734,11 +1901,14 @@ class MainActivity : Activity() {
         continuousPages.removeAllViews()
         continuousViews.clear()
         continuousPending.clear()
+        continuousStale.clear()
         continuousInFlight = -1
         val count = controller.pageCount
         continuousAspects = FloatArray(count)
         if (count <= 0) return
-        val width = (computeTargetWidthPx() * continuousZoom).toInt()
+        // El ancho de la tira ocupa la pantalla (por el zoom), sin el tope de
+        // render: el bitmap sí se acota, pero la página se escala al ancho real.
+        val width = continuousStripWidth()
         continuousContentWidth = width
         val provisionalHeight = (width * DEFAULT_PAGE_ASPECT).toInt().coerceAtLeast(1)
         for (i in 0 until count) {
@@ -1748,7 +1918,7 @@ class MainActivity : Activity() {
                 provisionalHeight
             ).apply { bottomMargin = (4 * resources.displayMetrics.density).toInt() }
             image.scaleType = ImageView.ScaleType.FIT_CENTER
-            image.setBackgroundColor(resources.getColor(R.color.bg_deep))
+            image.setBackgroundColor(themeColor(R.attr.pdfBackgroundDeep))
             image.contentDescription = getString(R.string.page_of, i + 1, count)
             image.setOnClickListener { toggleControlsVisibility() }
             continuousPages.addView(image)
@@ -1760,6 +1930,7 @@ class MainActivity : Activity() {
         continuousPages.layoutParams = continuousPages.layoutParams.apply {
             this.width = width
         }
+        applyContinuousStripGravity(width)
         continuousScroll.scrollTo(0, 0)
         continuousScroll.post {
             if (!isContinuousMode() || state != State.READING) return@post
@@ -1776,6 +1947,9 @@ class MainActivity : Activity() {
     /** Sigue la página visible al hacer scroll y mantiene cargada la ventana. */
     private fun onContinuousScroll(scrollY: Int) {
         if (state != State.READING || !isContinuousMode()) return
+        // Durante el pinch la tira se reescala sola: el scroll que dispara el
+        // layout no debe cambiar la página actual ni pedir renders (temblor).
+        if (continuousScaleDetector.isInProgress || continuousZoomApplyPosted) return
         var firstVisible = 0
         for (i in continuousViews.indices) {
             if (continuousViews[i].bottom >= scrollY) {
@@ -1806,9 +1980,9 @@ class MainActivity : Activity() {
             }
         }
         for (i in (lo..hi).sortedBy { Math.abs(it - center) }) {
-            if (continuousViews[i].drawable == null &&
-                i != continuousInFlight && i !in continuousPending
-            ) {
+            val image = continuousViews[i]
+            val needsRender = image.drawable == null || i in continuousStale
+            if (needsRender && i != continuousInFlight && i !in continuousPending) {
                 continuousPending.add(i)
             }
         }
@@ -1821,10 +1995,14 @@ class MainActivity : Activity() {
      */
     private fun requestNextContinuousPage() {
         if (continuousInFlight >= 0) return
+        // Durante el pinch no se piden renders: sus alturas cambiarían la
+        // tira bajo el dedo. Al soltar, rerenderContinuousWindow los relanza.
+        if (continuousScaleDetector.isInProgress) return
         while (continuousPending.isNotEmpty()) {
             val index = continuousPending.removeFirst()
             if (!controller.isOpen || index < 0 || index >= controller.pageCount) continue
-            if (continuousViews.getOrNull(index)?.drawable != null) continue
+            val image = continuousViews.getOrNull(index)
+            if (image?.drawable != null && index !in continuousStale) continue
             continuousInFlight = index
             controller.requestPage(index, continuousRenderWidth()) { bitmap ->
                 continuousInFlight = -1
@@ -1840,9 +2018,13 @@ class MainActivity : Activity() {
     private fun applyContinuousBitmap(index: Int, bitmap: Bitmap) {
         val image = continuousViews.getOrNull(index) ?: return
         if (bitmap.isRecycled) return
+        continuousStale.remove(index)
         image.setImageBitmap(bitmap)
         val aspect = bitmap.height.toFloat() / bitmap.width.toFloat()
         continuousAspects[index] = aspect
+        // Durante el pinch no se toca el alto: cambiaría el contenido bajo el
+        // dedo (choques con la página vecina). Se normaliza al soltar.
+        if (continuousScaleDetector.isInProgress) return
         val params = image.layoutParams
         val oldHeight = params.height
         val newHeight = (continuousContentWidth * aspect).toInt().coerceAtLeast(1)
@@ -1858,12 +2040,14 @@ class MainActivity : Activity() {
     /**
      * Aplica el zoom de la tira continua: ensancha el ScrollView y todas las
      * páginas, escala sus altos según el aspecto conocido y conserva la
-     * posición relativa de lectura.
+     * posición relativa de lectura (anclada al inicio del pinch, para que
+     * las llamadas encadenadas no compongan el desplazamiento).
      */
     private fun applyContinuousZoom() {
         if (continuousViews.isEmpty()) return
         val oldWidth = continuousContentWidth
-        val width = (computeTargetWidthPx() * continuousZoom).toInt()
+        val width = continuousStripWidth()
+        if (width == oldWidth) return
         continuousContentWidth = width
         continuousScroll.layoutParams = continuousScroll.layoutParams.apply {
             this.width = width
@@ -1871,6 +2055,7 @@ class MainActivity : Activity() {
         continuousPages.layoutParams = continuousPages.layoutParams.apply {
             this.width = width
         }
+        applyContinuousStripGravity(width)
         for (i in continuousViews.indices) {
             val image = continuousViews[i]
             val aspect = continuousAspects.getOrElse(i) { DEFAULT_PAGE_ASPECT }
@@ -1881,21 +2066,86 @@ class MainActivity : Activity() {
             }
         }
         continuousScroll.requestLayout()
-        if (oldWidth > 0) {
-            // Al escalar los altos proporcionalmente, mantener la posición.
-            val target = (continuousScroll.scrollY * width.toFloat() / oldWidth).toInt()
-            continuousScroll.post { continuousScroll.scrollTo(0, target) }
+        if (continuousZoomStartWidth > 0) {
+            // Mantener bajo los dedos lo que se está mirando: el alto total
+            // escala con el ancho, así que la posición del foco se recupera
+            // con una regla de tres (absoluta, sin componerse entre frames).
+            val ratio = width.toFloat() / continuousZoomStartWidth
+            pendingContinuousScrollTarget =
+                ((continuousZoomStartScrollY + continuousZoomFocusY) * ratio -
+                    continuousZoomFocusY).toInt().coerceAtLeast(0)
         }
     }
 
-    /** Descarta los bitmaps actuales y recarga la ventana al ancho actual. */
+    /** Coalesce los eventos de pinch (varios por frame) en un solo reescalado. */
+    private fun scheduleContinuousZoom() {
+        if (continuousZoomApplyPosted) return
+        continuousZoomApplyPosted = true
+        continuousHScroll.postOnAnimation {
+            continuousZoomApplyPosted = false
+            applyContinuousZoom()
+        }
+    }
+
+    /**
+     * Marca la ventana visible como obsoleta y la vuelve a pedir al ancho
+     * actual. No borra las imágenes: cada página se sustituye cuando llega su
+     * render nuevo (antes se quedaba en blanco y parpadeaba).
+     */
     private fun rerenderContinuousWindow() {
         if (state != State.READING || !isContinuousMode()) return
-        for (image in continuousViews) {
-            image.setImageDrawable(null)
-        }
+        if (continuousViews.isEmpty()) return
         continuousPending.clear()
+        val lo = (currentPage - CONTINUOUS_WINDOW).coerceAtLeast(0)
+        val hi = (currentPage + CONTINUOUS_WINDOW).coerceAtMost(continuousViews.size - 1)
+        for (i in lo..hi) {
+            continuousStale.add(i)
+        }
         ensureContinuousWindow(currentPage)
+    }
+
+    /**
+     * Reajusta los altos de todas las páginas al aspecto conocido y al ancho
+     * actual. Durante el pinch los altos no se actualizan (ver
+     * [applyContinuousBitmap]); esto los deja coherentes al soltar.
+     */
+    private fun reapplyContinuousHeights() {
+        if (continuousViews.isEmpty()) return
+        val width = continuousContentWidth
+        for (i in continuousViews.indices) {
+            val aspect = continuousAspects.getOrElse(i) { DEFAULT_PAGE_ASPECT }
+                .takeIf { it > 0f } ?: DEFAULT_PAGE_ASPECT
+            val image = continuousViews[i]
+            val params = image.layoutParams
+            val expected = (width * aspect).toInt().coerceAtLeast(1)
+            if (params.height != expected) {
+                params.height = expected
+                image.layoutParams = params
+            }
+        }
+    }
+
+    /** Ancho de la tira: el de la pantalla por el zoom (sin tope de render). */
+    private fun continuousStripWidth(): Int =
+        (resources.displayMetrics.widthPixels * continuousZoom).toInt().coerceAtLeast(1)
+
+    /**
+     * Centra la tira en horizontal cuando el zoom la hace más estrecha que la
+     * pantalla; si ocupa más, queda a la izquierda para desplazarse con el
+     * HorizontalScrollView.
+     */
+    private fun applyContinuousStripGravity(width: Int) {
+        val params = continuousScroll.layoutParams as? FrameLayout.LayoutParams ?: return
+        val viewport = resources.displayMetrics.widthPixels
+        val gravity = if (width < viewport) {
+            Gravity.CENTER_HORIZONTAL
+        } else {
+            Gravity.TOP or Gravity.START
+        }
+        if (params.gravity != gravity) {
+            params.gravity = gravity
+            continuousScroll.layoutParams = params
+        }
     }
 
     /** Ancho de render de la tira: el de la pantalla por el zoom, acotado. */
@@ -2123,8 +2373,8 @@ class MainActivity : Activity() {
                         }
                     )
                     favoriteView.imageTintList = ColorStateList.valueOf(
-                        this@MainActivity.resources.getColor(
-                            if (item.isFavorite) R.color.accent else R.color.text_secondary
+                        themeColor(
+                            if (item.isFavorite) R.attr.pdfAccentText else R.attr.pdfTextSecondary
                         )
                     )
                     favoriteView.contentDescription = getString(
@@ -2207,8 +2457,8 @@ class MainActivity : Activity() {
                 }
             )
             holder.favoriteButton.imageTintList = ColorStateList.valueOf(
-                this@MainActivity.resources.getColor(
-                    if (item.isFavorite) R.color.accent else R.color.text_secondary
+                themeColor(
+                    if (item.isFavorite) R.attr.pdfAccentText else R.attr.pdfTextSecondary
                 )
             )
             holder.favoriteButton.contentDescription = getString(
@@ -2397,7 +2647,13 @@ class MainActivity : Activity() {
                     View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                 )
         } else {
-            decor.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+            // En tema claro, iconos oscuros en la barra de estado (API 23+);
+            // en oscuro, los claros por defecto.
+            decor.systemUiVisibility = if (prefs.themeMode == Prefs.THEME_LIGHT) {
+                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            } else {
+                View.SYSTEM_UI_FLAG_VISIBLE
+            }
         }
         // Sin inmersivo, la ventana puede extenderse bajo la barra de
         // navegación del sistema: subir la barra del lector ese alto para
@@ -2464,11 +2720,15 @@ class MainActivity : Activity() {
     /**
      * Ancho objetivo del bitmap: el de la vista (tras el layout) o, si aún es 0,
      * el de la pantalla; siempre acotado para no crear bitmaps enormes.
+     * En modo continuo pageView está GONE y conserva el ancho de la última
+     * medida (p. ej. el vertical antes de rotar): ahí se usa siempre la
+     * medida actual de pantalla, que es el ancho real de la tira.
      */
     private fun computeTargetWidthPx(): Int {
-        val viewWidth = pageView.width
-        val base = if (viewWidth > 0) {
-            viewWidth
+        val base = if (state == State.READING && isContinuousMode()) {
+            resources.displayMetrics.widthPixels
+        } else if (pageView.width > 0) {
+            pageView.width
         } else {
             resources.displayMetrics.widthPixels
         }
@@ -2646,8 +2906,9 @@ class MainActivity : Activity() {
         // (alto/ancho) de una página A4 mientras no se conoce el real.
         private const val CONTINUOUS_WINDOW = 2
 
-        // Zoom máximo de la tira continua (el texto del PDF ya es vectorial
-        // al render, pero el ancho de render está acotado por memoria).
+        // Zoom de la tira continua: puede alejarse por debajo de 1 para ver
+        // la página completa, y acercarse hasta el máximo.
+        private const val MIN_CONTINUOUS_ZOOM = 0.2f
         private const val MAX_CONTINUOUS_ZOOM = 4f
         private const val DEFAULT_PAGE_ASPECT = 1.4f
     }

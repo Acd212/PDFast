@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Atributos semánticos de color del tema de PDFast.
+     Los layouts y drawables referencian SIEMPRE estos atributos
+     (?attr/pdf...), nunca colores concretos: así el tema oscuro/claro y el
+     color de acento elegido por el usuario se aplican sin tocar la UI. -->
+<resources>
+    <!-- Superficies -->
+    <attr name="pdfBackground" format="color" />
+    <attr name="pdfBackgroundDeep" format="color" />
+    <attr name="pdfSurface" format="color" />
+    <attr name="pdfSurfaceAlt" format="color" />
+    <attr name="pdfDivider" format="color" />
+    <attr name="pdfBarBackground" format="color" />
+    <attr name="pdfBorder" format="color" />
+
+    <!-- Texto -->
+    <attr name="pdfTextPrimary" format="color" />
+    <attr name="pdfTextSecondary" format="color" />
+    <attr name="pdfTextMuted" format="color" />
+
+    <!-- Acento (elegible por el usuario) -->
+    <attr name="pdfAccent" format="color" />
+    <attr name="pdfAccentText" format="color" />
+    <attr name="pdfOnAccent" format="color" />
+    <attr name="pdfAccentPressed" format="color" />
+    <attr name="pdfAccentSoft" format="color" />
+
+    <!-- Varios -->
+    <attr name="pdfDanger" format="color" />
+    <attr name="pdfRipple" format="color" />
+</resources>

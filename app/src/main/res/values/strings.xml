@@ -66,6 +66,19 @@
     <!-- Ajustes: modo de vista de la biblioteca -->
     <string name="settings_view_mode_list">Lista</string>
     <string name="settings_view_mode_cards">Tarjetas</string>
+    <!-- Ajustes: tema y color de acento -->
+    <string name="settings_theme_row">Tema: %1$s</string>
+    <string name="settings_theme_title">Tema</string>
+    <string name="settings_theme_dark">Oscuro</string>
+    <string name="settings_theme_light">Claro</string>
+    <string name="settings_accent_row">Color de acento: %1$s</string>
+    <string name="settings_accent_title">Color de acento</string>
+    <string name="accent_amber">Ámbar</string>
+    <string name="accent_blue">Azul</string>
+    <string name="accent_green">Verde</string>
+    <string name="accent_rose">Rosa</string>
+    <string name="accent_violet">Violeta</string>
+    <string name="accent_teal">Verde azulado</string>
     <!-- Biblioteca: favoritos -->
     <string name="library_favorites_section">Favoritos</string>
     <string name="library_favorite_origin">Favorito</string>

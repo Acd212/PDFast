@@ -50,7 +50,8 @@ class Prefs(context: Context) {
 
     /**
      * Último zoom relativo a la escala base del modo de ajuste guardado,
-     * siempre entre 1 y 4.
+     * entre [MIN_ZOOM] (puede alejarse por debajo de 1 hasta ver la página
+     * entera según el modo) y [MAX_ZOOM].
      */
     var lastZoom: Float
         get() = prefs.getFloat(KEY_LAST_ZOOM, DEFAULT_ZOOM)
@@ -95,6 +96,28 @@ class Prefs(context: Context) {
         get() = prefs.getBoolean(KEY_FULLSCREEN_READING, false)
         set(value) {
             prefs.edit().putBoolean(KEY_FULLSCREEN_READING, value).apply()
+        }
+
+    /**
+     * Tema de la app: [THEME_DARK] (por defecto) o [THEME_LIGHT].
+     * Es una preferencia de UI: [clear] / [clearLastDocument] no la borran.
+     * El cambio se aplica al recrear la actividad (MainActivity).
+     */
+    var themeMode: String
+        get() = validatedThemeMode(prefs.getString(KEY_THEME_MODE, null))
+        set(value) {
+            prefs.edit().putString(KEY_THEME_MODE, validatedThemeMode(value)).apply()
+        }
+
+    /**
+     * Color de acento elegido: uno de [ACCENT_COLORS] ([ACCENT_AMBER] por
+     * defecto). Igual que [themeMode], es preferencia de UI y no la borran
+     * [clear] ni [clearLastDocument].
+     */
+    var accentColor: String
+        get() = validatedAccentColor(prefs.getString(KEY_ACCENT_COLOR, null))
+        set(value) {
+            prefs.edit().putString(KEY_ACCENT_COLOR, validatedAccentColor(value)).apply()
         }
 
     /**
@@ -389,6 +412,23 @@ class Prefs(context: Context) {
         }
     }
 
+    // Normaliza el tema: solo DARK/LIGHT; cualquier otro valor cae a DARK.
+    private fun validatedThemeMode(value: String?): String {
+        val normalized = value?.trim() ?: return THEME_DARK
+        return if (normalized.equals(THEME_LIGHT, ignoreCase = true)) {
+            THEME_LIGHT
+        } else {
+            THEME_DARK
+        }
+    }
+
+    // Normaliza el acento: debe ser uno de ACCENT_COLORS; si no, AMBER.
+    private fun validatedAccentColor(value: String?): String {
+        val normalized = value?.trim()?.uppercase(java.util.Locale.ROOT)
+            ?: return ACCENT_AMBER
+        return ACCENT_COLORS.firstOrNull { it == normalized } ?: ACCENT_AMBER
+    }
+
     // Normaliza el modo de vista de la biblioteca: solo LIST/CARDS.
     // Acepta mayúsculas/minúsculas y espacios; cualquier otro valor (o null)
     // se lee como LIST, el valor por defecto.
@@ -439,8 +479,10 @@ class Prefs(context: Context) {
         private const val KEY_LIBRARY_VIEW_MODE = "library_view_mode"
         private const val KEY_READING_VIEW_MODE = "reading_view_mode"
         private const val KEY_SWIPE_ORIENTATION_BY_URI = "swipe_orientation_by_uri"
+        private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_ACCENT_COLOR = "accent_color"
 
-        const val MIN_ZOOM = 1f
+        const val MIN_ZOOM = 0.05f
         const val MAX_ZOOM = 4f
         const val DEFAULT_ZOOM = 1f
         const val DEFAULT_FIT_MODE = "WIDTH"
@@ -454,5 +496,18 @@ class Prefs(context: Context) {
         const val MAX_FAVORITE_PDFS = 100
         const val READING_MODE_PAGE = "PAGE"
         const val READING_MODE_CONTINUOUS = "CONTINUOUS"
+
+        // Tema y acento de la interfaz (ver MainActivity.applyThemeFromPrefs).
+        const val THEME_DARK = "DARK"
+        const val THEME_LIGHT = "LIGHT"
+        const val ACCENT_AMBER = "AMBER"
+        const val ACCENT_BLUE = "BLUE"
+        const val ACCENT_GREEN = "GREEN"
+        const val ACCENT_ROSE = "ROSE"
+        const val ACCENT_VIOLET = "VIOLET"
+        const val ACCENT_TEAL = "TEAL"
+        val ACCENT_COLORS = listOf(
+            ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_ROSE, ACCENT_VIOLET, ACCENT_TEAL
+        )
     }
 }

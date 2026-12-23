@@ -11,6 +11,6 @@
     android:paddingEnd="16dp"
     android:paddingBottom="6dp"
     android:textAllCaps="true"
-    android:textColor="@color/accent"
+    android:textColor="?attr/pdfAccentText"
     android:textSize="12sp"
     android:textStyle="bold" />

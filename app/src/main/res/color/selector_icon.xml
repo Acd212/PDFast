@@ -3,10 +3,10 @@
      pulsar y atenuado cuando el botón está deshabilitado. -->
 <selector xmlns:android="http://schemas.android.com/apk/res/android">
     <item
-        android:color="@color/text_muted"
+        android:color="?attr/pdfTextMuted"
         android:state_enabled="false" />
     <item
-        android:color="@color/accent_pressed"
+        android:color="?attr/pdfAccentPressed"
         android:state_pressed="true" />
-    <item android:color="@color/text_primary" />
+    <item android:color="?attr/pdfTextPrimary" />
 </selector>

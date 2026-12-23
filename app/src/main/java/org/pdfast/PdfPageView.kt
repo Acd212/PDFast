@@ -77,8 +77,9 @@ class PdfPageView @JvmOverloads constructor(
     companion object {
         const val MIN_ZOOM = 1f
         const val MAX_ZOOM = 4f
-        // Fondo del visor: @color/bg_deep (#0B0C10).
-        private const val BACKGROUND_COLOR = 0xFF0B0C10.toInt()
+        // Suelo absoluto del zoom relativo al alejar (ver minZoomFor): evita
+        // valores absurdos con páginas de aspecto extremo.
+        private const val MIN_ZOOM_OUT = 0.05f
         // Feedback visual al paginar deslizando: la página sigue al dedo
         // atenuada y con un tope de desplazamiento.
         private const val SWIPE_ATTENUATION = 0.7f
@@ -88,10 +89,12 @@ class PdfPageView @JvmOverloads constructor(
         private const val SWIPE_THRESHOLD_FRACTION = 0.15f
         // Duraciones de las animaciones de deslizamiento (framework,
         // ValueAnimator): salida de la página vieja, entrada de la nueva
-        // y retroceso (snap-back) sin cambio de página.
-        private const val SWIPE_OUT_DURATION_MS = 320L
-        private const val SWIPE_IN_DURATION_MS = 340L
-        private const val SWIPE_BACK_DURATION_MS = 280L
+        // y retroceso (snap-back) sin cambio de página. Cortas: la página
+        // vecina ya está precargada y un cambio de página debe sentirse
+        // inmediato (antes 320/340 ms se notaban lentos).
+        private const val SWIPE_OUT_DURATION_MS = 200L
+        private const val SWIPE_IN_DURATION_MS = 220L
+        private const val SWIPE_BACK_DURATION_MS = 200L
     }
 
     /** Aviso opcional cuando cambia el tamaño de la vista (p. ej. al rotar). */
@@ -135,6 +138,16 @@ class PdfPageView @JvmOverloads constructor(
     private var offsetY: Float = 0f
 
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+    // Fondo del visor (?attr/pdfBackgroundDeep): casi negro en el tema oscuro
+    // y gris cálido en el claro, para que la página blanca destaque.
+    private val backgroundColor: Int = context.obtainStyledAttributes(
+        intArrayOf(R.attr.pdfBackgroundDeep)
+    ).let { typed ->
+        val color = typed.getColor(0, 0xFF0B0C10.toInt())
+        typed.recycle()
+        color
+    }
 
     // Última posición conocida del dedo para el arrastre.
     private var lastTouchX: Float = 0f
@@ -208,7 +221,7 @@ class PdfPageView @JvmOverloads constructor(
                 cancelAnimation()
                 pendingEnterForward = null
                 restoreAfterSwipe()
-                if (zoom > 1.01f) {
+                if (Math.abs(zoom - 1f) > 0.01f) {
                     // Volver al ajuste del modo actual (zoom 1), centrado.
                     zoom = MIN_ZOOM
                     fitAndCenter()
@@ -554,7 +567,7 @@ class PdfPageView @JvmOverloads constructor(
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         // El fondo oscuro llena toda la vista; la página va en 0..viewportHeight.
-        canvas.drawColor(BACKGROUND_COLOR)
+        canvas.drawColor(backgroundColor)
 
         val current = bitmap ?: return
         if (current.isRecycled || width == 0 || height == 0) return
@@ -647,14 +660,18 @@ class PdfPageView @JvmOverloads constructor(
                                 } else {
                                     !horizontalDominant
                                 }
-                                if (dominantIsSwipeAxis) {
+                                val axisDelta = if (horizontalDominant) totalDx else totalDy
+                                if (dominantIsSwipeAxis &&
+                                    !canPanInDirection(horizontalDominant, axisDelta)
+                                ) {
                                     swipeState = SwipeGestureState.PAGING
                                     isPanning = false
                                     applySwipePagingOffset(totalDx, totalDy)
                                     invalidate()
                                 } else {
-                                    // Arrastre en el otro eje: pan normal,
-                                    // igual que con zoom > 1.
+                                    // Arrastre en el otro eje, o página que aún
+                                    // se puede desplazar en la dirección del
+                                    // gesto: pan normal, igual que con zoom > 1.
                                     swipeState = SwipeGestureState.PANNING
                                     isPanning = true
                                     applyPanDelta(
@@ -756,6 +773,44 @@ class PdfPageView @JvmOverloads constructor(
         offsetY += dy
         clampPan()
         invalidate()
+    }
+
+    /**
+     * True si arrastrar [delta] px en ese eje todavía desplaza la página en
+     * esa dirección (queda contenido más allá del borde). En el borde del
+     * contenido devuelve false: ahí el deslizamiento pasa a cambiar de
+     * página, de modo que se puede paginar sin alejar el zoom.
+     */
+    private fun canPanInDirection(horizontal: Boolean, delta: Float): Boolean {
+        val current = bitmap ?: return false
+        if (delta == 0f || current.isRecycled || width == 0 || height == 0 ||
+            current.width <= 0 || current.height <= 0
+        ) {
+            return false
+        }
+        val absoluteScale = baseScale(current, width, viewportHeightPx()) * zoom
+        if (absoluteScale <= 0f) return false
+        return if (horizontal) {
+            val scaledWidth = current.width * absoluteScale
+            if (scaledWidth <= width) {
+                false
+            } else if (delta > 0f) {
+                // Arrastrar a la derecha: mueve el contenido hacia 0.
+                offsetX < -0.5f
+            } else {
+                offsetX > width - scaledWidth + 0.5f
+            }
+        } else {
+            val viewportH = viewportHeightPx()
+            val scaledHeight = current.height * absoluteScale
+            if (scaledHeight <= viewportH) {
+                false
+            } else if (delta > 0f) {
+                offsetY < -0.5f
+            } else {
+                offsetY > viewportH - scaledHeight + 0.5f
+            }
+        }
     }
 
     /**
@@ -956,7 +1011,8 @@ class PdfPageView @JvmOverloads constructor(
         val current = bitmap ?: return
         if (width == 0 || height == 0 || current.width == 0 || current.height == 0) return
 
-        val clampedZoom = targetZoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
+        val minZoom = minZoomFor(current, width, viewportHeightPx())
+        val clampedZoom = targetZoom.coerceIn(minZoom, MAX_ZOOM)
         if (clampedZoom == zoom) return
 
         val base = baseScale(current, width, viewportHeightPx())
@@ -972,6 +1028,30 @@ class PdfPageView @JvmOverloads constructor(
         offsetX = focusX - contentX * newAbsoluteScale
         offsetY = focusY - contentY * newAbsoluteScale
         clampPan()
+    }
+
+    /**
+     * Zoom mínimo relativo permitido: el que muestra la página entera
+     * (escala de ajuste a la página) respecto a la escala base del modo.
+     * En PAGE es 1; en WIDTH/HEIGHT puede ser menor (p. ej. en horizontal con
+     * ajuste al ancho se puede alejar hasta ver la página completa).
+     */
+    private fun minZoomFor(current: Bitmap, viewWidth: Int, viewportH: Int): Float {
+        if (viewWidth <= 0 || viewportH <= 0 ||
+            current.width <= 0 || current.height <= 0
+        ) {
+            return MIN_ZOOM
+        }
+        val widthScale = viewWidth.toFloat() / current.width
+        val heightScale = viewportH.toFloat() / current.height
+        val pageScale = Math.min(widthScale, heightScale)
+        val base = when (fitMode) {
+            FitMode.WIDTH -> widthScale
+            FitMode.HEIGHT -> heightScale
+            FitMode.PAGE -> pageScale
+        }
+        if (base <= 0f || pageScale <= 0f) return MIN_ZOOM
+        return (pageScale / base).coerceIn(MIN_ZOOM_OUT, 1f)
     }
 
     /**

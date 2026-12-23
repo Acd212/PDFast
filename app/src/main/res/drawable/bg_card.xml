@@ -2,7 +2,7 @@
 <!-- Tarjeta de fila de biblioteca (y avisos del lector): superficie
      redondeada 14dp con ripple recortado a la forma. -->
 <ripple xmlns:android="http://schemas.android.com/apk/res/android"
-    android:color="@color/ripple">
+    android:color="?attr/pdfRipple">
     <item android:id="@android:id/mask">
         <shape android:shape="rectangle">
             <corners android:radius="14dp" />
@@ -12,7 +12,7 @@
     <item>
         <shape android:shape="rectangle">
             <corners android:radius="14dp" />
-            <solid android:color="@color/surface" />
+            <solid android:color="?attr/pdfSurface" />
         </shape>
     </item>
 </ripple>

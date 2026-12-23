@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Fondo circular del botón flotante de la biblioteca: acento con ripple. -->
 <ripple xmlns:android="http://schemas.android.com/apk/res/android"
-    android:color="@color/ripple">
+    android:color="?attr/pdfRipple">
     <item>
         <shape android:shape="oval">
-            <solid android:color="@color/accent" />
+            <solid android:color="?attr/pdfAccent" />
         </shape>
     </item>
 </ripple>

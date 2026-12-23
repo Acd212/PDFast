@@ -1,16 +1,37 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- AppTheme: Material oscuro del framework, sin barra de accion.
-     Diálogos (AlertDialog), PopupMenu y EditText del framework heredan
-     de aquí el fondo oscuro, el texto cálido y el acento ámbar. -->
+<!-- Temas de PDFast.
+     - AppTheme: tema oscuro cálido (por defecto).
+     - AppTheme.Light: tema claro de papel cálido.
+     - Accent.*: paletas de acento elegibles por el usuario; se aplican
+       ENCIMA del tema base con Theme.applyStyle (API 23+) desde
+       MainActivity. En tema claro se aplica además *.Light, que oscurece
+       el acento usado como texto/icono para que se lea sobre fondo claro.
+     Los layouts y drawables usan los atributos ?attr/pdf... (attrs.xml). -->
 <resources>
+
     <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+        <!-- Semánticos: tema oscuro -->
+        <item name="pdfBackground">@color/bg_dark</item>
+        <item name="pdfBackgroundDeep">@color/bg_deep</item>
+        <item name="pdfSurface">@color/surface</item>
+        <item name="pdfSurfaceAlt">@color/surface_alt</item>
+        <item name="pdfDivider">@color/divider</item>
+        <item name="pdfTextPrimary">@color/text_primary</item>
+        <item name="pdfTextSecondary">@color/text_secondary</item>
+        <item name="pdfTextMuted">@color/text_muted</item>
+        <item name="pdfDanger">@color/danger</item>
+        <item name="pdfBarBackground">@color/bar_bg</item>
+        <item name="pdfRipple">@color/ripple</item>
+        <item name="pdfBorder">@color/border</item>
+
+        <!-- Framework (diálogos, popups, campos de texto) -->
         <item name="android:windowBackground">@color/bg_dark</item>
         <item name="android:colorBackground">@color/bg_dark</item>
-        <item name="android:colorPrimary">@color/accent</item>
+        <item name="android:colorPrimary">?attr/pdfAccent</item>
         <item name="android:colorPrimaryDark">@color/bg_deep</item>
-        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:colorAccent">?attr/pdfAccent</item>
         <item name="android:colorControlNormal">@color/text_secondary</item>
-        <item name="android:colorControlActivated">@color/accent</item>
+        <item name="android:colorControlActivated">?attr/pdfAccent</item>
         <item name="android:colorControlHighlight">@color/ripple</item>
         <item name="android:colorForeground">@color/text_primary</item>
         <item name="android:textColorPrimary">@color/text_primary</item>
@@ -20,4 +41,112 @@
         <item name="android:navigationBarColor">@color/bg_deep</item>
         <item name="android:windowDrawsSystemBarBackgrounds">true</item>
     </style>
+
+    <style name="AppTheme.Light" parent="android:Theme.Material.Light.NoActionBar">
+        <!-- Semánticos: tema claro -->
+        <item name="pdfBackground">@color/light_bg</item>
+        <item name="pdfBackgroundDeep">@color/light_bg_deep</item>
+        <item name="pdfSurface">@color/light_surface</item>
+        <item name="pdfSurfaceAlt">@color/light_surface_alt</item>
+        <item name="pdfDivider">@color/light_divider</item>
+        <item name="pdfTextPrimary">@color/light_text_primary</item>
+        <item name="pdfTextSecondary">@color/light_text_secondary</item>
+        <item name="pdfTextMuted">@color/light_text_muted</item>
+        <item name="pdfDanger">@color/light_danger</item>
+        <item name="pdfBarBackground">@color/light_bar_bg</item>
+        <item name="pdfRipple">@color/light_ripple</item>
+        <item name="pdfBorder">@color/light_border</item>
+
+        <!-- Framework (diálogos, popups, campos de texto) -->
+        <item name="android:windowBackground">@color/light_bg</item>
+        <item name="android:colorBackground">@color/light_bg</item>
+        <item name="android:colorPrimary">?attr/pdfAccent</item>
+        <item name="android:colorPrimaryDark">@color/light_bg_deep</item>
+        <item name="android:colorAccent">?attr/pdfAccent</item>
+        <item name="android:colorControlNormal">@color/light_text_secondary</item>
+        <item name="android:colorControlActivated">?attr/pdfAccent</item>
+        <item name="android:colorControlHighlight">@color/light_ripple</item>
+        <item name="android:colorForeground">@color/light_text_primary</item>
+        <item name="android:textColorPrimary">@color/light_text_primary</item>
+        <item name="android:textColorSecondary">@color/light_text_secondary</item>
+        <item name="android:textColorHint">@color/light_text_muted</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">@color/light_bg</item>
+        <!-- La barra de navegación se queda oscura con iconos claros:
+             windowLightNavigationBar solo existe desde API 27 y el lector
+             suele ir a pantalla completa. -->
+        <item name="android:navigationBarColor">@color/bg_deep</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+    </style>
+
+    <!-- Paletas de acento. Cada una define el color de acento y sus
+         derivados; *.Light oscurece solo el acento de texto/iconos.
+         El estilo base vacío evita la herencia implícita rota de "Accent". -->
+    <style name="Accent" />
+    <style name="Accent.Amber">
+        <item name="pdfAccent">#E8B25C</item>
+        <item name="pdfAccentPressed">#F2C377</item>
+        <item name="pdfAccentSoft">#26E8B25C</item>
+        <item name="pdfAccentText">#E8B25C</item>
+        <item name="pdfOnAccent">#1E1608</item>
+    </style>
+    <style name="Accent.Amber.Light">
+        <item name="pdfAccentText">#8A5A00</item>
+    </style>
+
+    <style name="Accent.Blue">
+        <item name="pdfAccent">#6FA8FF</item>
+        <item name="pdfAccentPressed">#93BCFF</item>
+        <item name="pdfAccentSoft">#266FA8FF</item>
+        <item name="pdfAccentText">#6FA8FF</item>
+        <item name="pdfOnAccent">#081726</item>
+    </style>
+    <style name="Accent.Blue.Light">
+        <item name="pdfAccentText">#1F5FBF</item>
+    </style>
+
+    <style name="Accent.Green">
+        <item name="pdfAccent">#7BC67E</item>
+        <item name="pdfAccentPressed">#9AD69C</item>
+        <item name="pdfAccentSoft">#267BC67E</item>
+        <item name="pdfAccentText">#7BC67E</item>
+        <item name="pdfOnAccent">#081708</item>
+    </style>
+    <style name="Accent.Green.Light">
+        <item name="pdfAccentText">#2E7D33</item>
+    </style>
+
+    <style name="Accent.Rose">
+        <item name="pdfAccent">#F28BA0</item>
+        <item name="pdfAccentPressed">#F7A9B8</item>
+        <item name="pdfAccentSoft">#26F28BA0</item>
+        <item name="pdfAccentText">#F28BA0</item>
+        <item name="pdfOnAccent">#240811</item>
+    </style>
+    <style name="Accent.Rose.Light">
+        <item name="pdfAccentText">#B02A48</item>
+    </style>
+
+    <style name="Accent.Violet">
+        <item name="pdfAccent">#B79CFF</item>
+        <item name="pdfAccentPressed">#CBB8FF</item>
+        <item name="pdfAccentSoft">#26B79CFF</item>
+        <item name="pdfAccentText">#B79CFF</item>
+        <item name="pdfOnAccent">#130A28</item>
+    </style>
+    <style name="Accent.Violet.Light">
+        <item name="pdfAccentText">#6A45D8</item>
+    </style>
+
+    <style name="Accent.Teal">
+        <item name="pdfAccent">#63D2C7</item>
+        <item name="pdfAccentPressed">#8ADFD7</item>
+        <item name="pdfAccentSoft">#2663D2C7</item>
+        <item name="pdfAccentText">#63D2C7</item>
+        <item name="pdfOnAccent">#04211E</item>
+    </style>
+    <style name="Accent.Teal.Light">
+        <item name="pdfAccentText">#12796F</item>
+    </style>
+
 </resources>

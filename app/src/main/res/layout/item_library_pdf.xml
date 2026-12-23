@@ -25,7 +25,7 @@
             android:layout_width="28dp"
             android:layout_height="28dp"
             android:src="@drawable/ic_pdf"
-            android:tint="@color/accent" />
+            android:tint="?attr/pdfAccentText" />
     </LinearLayout>
 
     <LinearLayout
@@ -42,7 +42,7 @@
             android:ellipsize="end"
             android:fontFamily="sans-serif-medium"
             android:maxLines="2"
-            android:textColor="@color/text_primary"
+            android:textColor="?attr/pdfTextPrimary"
             android:textSize="16sp" />
 
         <TextView
@@ -52,7 +52,7 @@
             android:layout_marginTop="2dp"
             android:ellipsize="end"
             android:maxLines="1"
-            android:textColor="@color/text_secondary"
+            android:textColor="?attr/pdfTextSecondary"
             android:textSize="13sp" />
     </LinearLayout>
 

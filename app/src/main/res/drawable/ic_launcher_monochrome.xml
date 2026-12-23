@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Silueta monocroma para iconos temáticos (Android 13+): documento con
+     esquina doblada. El sistema aplica el color del tema sobre esta máscara. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Cuerpo del documento -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M34,16h24l16,16v60H34z" />
+
+    <!-- Esquina doblada -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M58,16v16h16z" />
+</vector>
