@@ -350,6 +350,37 @@ class MainActivity : Activity() {
         libraryList.adapter = libraryAdapter
 
         libraryAddButton.setOnClickListener { showAddDocumentOptions() }
+
+        // Insets de las barras del sistema (Android 15+ dibuja a pantalla
+        // completa por defecto): la biblioteca y el botón flotante se apartan
+        // de la barra de estado y de la de navegación. Solo desde API 35,
+        // donde el edge-to-edge es obligatorio; antes el sistema ya encaja el
+        // contenido y aplicar los insets lo desplazaría dos veces.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            val rootView = findViewById<View>(R.id.mainRoot)
+            val baseEmptyPadding = intArrayOf(
+                emptyLayout.paddingStart,
+                emptyLayout.paddingTop,
+                emptyLayout.paddingEnd,
+                emptyLayout.paddingBottom
+            )
+            val fabLayoutParams = libraryAddButton.layoutParams as FrameLayout.LayoutParams
+            val baseFabBottomMargin = fabLayoutParams.bottomMargin
+            rootView.setOnApplyWindowInsetsListener { _, insets ->
+                val topInset = insets.systemWindowInsetTop
+                val bottomInset = insets.systemWindowInsetBottom
+                emptyLayout.setPaddingRelative(
+                    baseEmptyPadding[0],
+                    baseEmptyPadding[1] + topInset,
+                    baseEmptyPadding[2],
+                    baseEmptyPadding[3] + bottomInset
+                )
+                fabLayoutParams.bottomMargin = baseFabBottomMargin + bottomInset
+                libraryAddButton.layoutParams = fabLayoutParams
+                insets
+            }
+        }
+
         openAnotherButton.setOnClickListener { closeDocument() }
         findViewById<Button>(R.id.errorOpenButton).setOnClickListener { launchPdfPicker() }
         findViewById<Button>(R.id.errorLibraryButton).setOnClickListener { closeDocument() }
@@ -433,19 +464,27 @@ class MainActivity : Activity() {
      */
     private fun applyThemeFromPrefs() {
         val light = prefs.themeMode == Prefs.THEME_LIGHT
-        setTheme(if (light) R.style.AppTheme_Light else R.style.AppTheme)
-        // applyStyle (API 23, minSdk) superpone la paleta de acento al base.
-        theme.applyStyle(accentOverlayRes(prefs.accentColor), true)
-        if (light) {
-            // En claro, el acento como texto/icono se oscurece para leerse.
-            theme.applyStyle(accentLightOverlayRes(prefs.accentColor), true)
-        }
-        // El decorado pudo crearse antes con el tema del manifiesto (oscuro):
-        // fijar la barra de estado del tema elegido.
-        window.statusBarColor = if (light) {
-            themeColor(R.attr.pdfBackground)
-        } else {
-            themeColor(R.attr.pdfBackgroundDeep)
+        try {
+            setTheme(if (light) R.style.AppTheme_Light else R.style.AppTheme)
+            // applyStyle (API 23, minSdk) superpone la paleta de acento al base.
+            theme.applyStyle(accentOverlayRes(prefs.accentColor), true)
+            if (light) {
+                // En claro, el acento como texto/icono se oscurece para leerse.
+                theme.applyStyle(accentLightOverlayRes(prefs.accentColor), true)
+            }
+            // El decorado pudo crearse antes con el tema del manifiesto (oscuro):
+            // fijar la barra de estado del tema elegido.
+            window.statusBarColor = if (light) {
+                themeColor(R.attr.pdfBackground)
+            } else {
+                themeColor(R.attr.pdfBackgroundDeep)
+            }
+        } catch (e: Exception) {
+            // Una preferencia de tema no debe tumbar la app: volver al tema
+            // oscuro por defecto con el acento ámbar.
+            Log.e(TAG, "No se pudo aplicar el tema guardado; usando el oscuro", e)
+            setTheme(R.style.AppTheme)
+            theme.applyStyle(R.style.Accent_Amber, true)
         }
     }
 
@@ -502,7 +541,7 @@ class MainActivity : Activity() {
                 dialog.dismiss()
                 if (modes[which] != prefs.themeMode) {
                     prefs.themeMode = modes[which]
-                    recreate()
+                    scheduleRecreate()
                 }
             }
             .setNegativeButton(android.R.string.cancel, null)
@@ -522,11 +561,20 @@ class MainActivity : Activity() {
                 val chosen = Prefs.ACCENT_COLORS[which]
                 if (chosen != prefs.accentColor) {
                     prefs.accentColor = chosen
-                    recreate()
+                    scheduleRecreate()
                 }
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
+    }
+
+    /**
+     * Recrea la actividad FUERA del despacho del clic del diálogo: hacerlo
+     * dentro del callback puede dejar la ventana del diálogo a medio cerrar
+     * en algunas implementaciones de fabricante.
+     */
+    private fun scheduleRecreate() {
+        window.decorView.post { recreate() }
     }
 
     // ------------------------------------------------------------------
