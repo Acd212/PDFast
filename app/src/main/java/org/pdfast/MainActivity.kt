@@ -2866,7 +2866,12 @@ class MainActivity : Activity() {
             epubWebView.destroy()
         }
         // Miniaturas de la biblioteca: nadie las está dibujando ya.
+        // Vaciar ANTES de reciclar: LruCache recalcula el tamaño al vaciarse y
+        // un bitmap ya reciclado puede reportar otro tamaño, lo que lanza
+        // IllegalStateException ("sizeOf() is reporting inconsistent
+        // results") y cierra la app al recrear la actividad (cambio de tema).
         val thumbSnapshot = thumbCache.snapshot()
+        thumbCache.evictAll()
         for (bitmap in thumbSnapshot.values) {
             if (!bitmap.isRecycled) {
                 try {
@@ -2876,7 +2881,6 @@ class MainActivity : Activity() {
                 }
             }
         }
-        thumbCache.evictAll()
         boundThumbViews.clear()
         thumbInFlight.clear()
         // Detener el escaneo de la biblioteca y descartar resultados tardíos.
