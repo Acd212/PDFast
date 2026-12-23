@@ -99,4 +99,17 @@
     <string name="chapter_of">Capítulo %1$d de %2$d ▾</string>
     <string name="epub_toc">Índice</string>
     <string name="library_add_actions">Añadir a la biblioteca</string>
+    <!-- Actualización desde GitHub -->
+    <string name="settings_view_mode_row">Modo de vista: %1$s</string>
+    <string name="check_updates">Buscar actualizaciones</string>
+    <string name="checking_updates">Buscando actualizaciones…</string>
+    <string name="update_up_to_date">Ya tienes la última versión</string>
+    <string name="update_error">No se pudo comprobar la actualización</string>
+    <string name="update_no_apk">La última versión no incluye APK</string>
+    <string name="update_available_title">Actualización disponible</string>
+    <string name="update_available_message">Hay una versión nueva %1$s (instalada %2$s). ¿Actualizar ahora?</string>
+    <string name="update_now">Actualizar</string>
+    <string name="update_downloading">Descargando actualización…</string>
+    <string name="update_invalid_apk">El archivo descargado no es un APK válido de PDFast</string>
+    <string name="update_install_error">No se pudo abrir el instalador</string>
 </resources>

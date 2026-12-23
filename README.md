@@ -2,7 +2,8 @@
 
 Lector minimalista de documentos para Android: PDF, cómics CBZ y EPUB.
 Kotlin puro sobre el framework de Android, sin dependencias externas,
-sin anuncios, sin telemetría y sin permisos de red ni de almacenamiento.
+sin anuncios, sin telemetría y sin permisos de almacenamiento. El único uso
+de red (INTERNET) es comprobar actualizaciones en el repositorio oficial.
 
 ## Funciones
 
@@ -16,6 +17,8 @@ sin anuncios, sin telemetría y sin permisos de red ni de almacenamiento.
 - Barra de controles ocultable, pantalla completa inmersiva, saltador de
   páginas, compartir y eliminar archivos, y apertura del último documento
   recordada.
+- Actualización desde la propia app: consulta la última release de
+  https://github.com/Acd212/PDFast y descarga e instala su APK.
 
 ## Requisitos
 

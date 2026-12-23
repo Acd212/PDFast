@@ -1,6 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- Solo para comprobar y descargar actualizaciones del repositorio
+         oficial (GitHub). No hay otros usos de red. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Para abrir el instalador del APK descargado (Android 8+). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
     <application
         android:allowBackup="false"
         android:icon="@drawable/ic_launcher"
@@ -16,6 +23,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Entrega el APK descargado al instalador por content://
+             (file:// está prohibido desde Android 7). -->
+        <provider
+            android:name=".ApkFileProvider"
+            android:authorities="${applicationId}.apkprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
     </application>
 

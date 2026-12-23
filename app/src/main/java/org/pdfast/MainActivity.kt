@@ -37,15 +37,20 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.PopupMenu
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import java.io.FileOutputStream
 import java.lang.ref.WeakReference
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicInteger
+import org.json.JSONObject
 
 /**
  * Actividad principal y única de PDFast (framework puro, sin AndroidX).
@@ -1092,7 +1097,37 @@ class MainActivity : Activity() {
         )
     }
 
+    /**
+     * Ajustes de la biblioteca: menú con el modo de vista y la búsqueda de
+     * actualizaciones (el repositorio oficial es público, sin token).
+     */
     private fun showSettingsDialog() {
+        val cards = prefs.libraryViewMode == Prefs.VIEW_MODE_CARDS
+        showOptionsDialog(
+            getString(R.string.settings_title),
+            listOf(
+                MenuOption(
+                    getString(
+                        R.string.settings_view_mode_row,
+                        getString(
+                            if (cards) {
+                                R.string.settings_view_mode_cards
+                            } else {
+                                R.string.settings_view_mode_list
+                            }
+                        )
+                    ),
+                    if (cards) R.drawable.ic_view_continuous else R.drawable.ic_view_page
+                ) { showViewModeDialog() },
+                MenuOption(getString(R.string.check_updates), R.drawable.ic_update) {
+                    checkForUpdates(manual = true)
+                }
+            )
+        )
+    }
+
+    /** Submenú de modo de vista: lista o tarjetas con miniaturas. */
+    private fun showViewModeDialog() {
         var selected = if (prefs.libraryViewMode == Prefs.VIEW_MODE_CARDS) 1 else 0
         AlertDialog.Builder(this)
             .setTitle(R.string.settings_title)
@@ -1118,6 +1153,214 @@ class MainActivity : Activity() {
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
+    }
+
+    // ------------------------------------------------------------------
+    // Actualización desde GitHub (repositorio oficial público)
+    // ------------------------------------------------------------------
+
+    /**
+     * Consulta la última release del repositorio en un hilo de fondo y, si
+     * hay versión nueva con APK, ofrece actualizar. Los errores de red
+     * nunca crashean: solo se avisa (si la búsqueda la pidió el usuario).
+     */
+    private fun checkForUpdates(manual: Boolean) {
+        if (manual) {
+            Toast.makeText(this, R.string.checking_updates, Toast.LENGTH_SHORT).show()
+        }
+        try {
+            libraryExecutor.execute {
+                var failure = false
+                var tag: String? = null
+                var apkUrl: String? = null
+                try {
+                    val connection = URL(UPDATE_API_URL).openConnection() as HttpURLConnection
+                    connection.connectTimeout = UPDATE_TIMEOUT_MS
+                    connection.readTimeout = UPDATE_TIMEOUT_MS
+                    connection.setRequestProperty("User-Agent", "PDFast")
+                    connection.setRequestProperty("Accept", "application/vnd.github+json")
+                    try {
+                        connection.inputStream.use { input ->
+                            val json = JSONObject(input.bufferedReader().readText())
+                            tag = json.optString("tag_name").trim().ifEmpty { null }
+                            val assets = json.optJSONArray("assets")
+                            if (assets != null) {
+                                for (i in 0 until assets.length()) {
+                                    val asset = assets.optJSONObject(i) ?: continue
+                                    val name = asset.optString("name")
+                                    if (name.lowercase(java.util.Locale.ROOT).endsWith(".apk")) {
+                                        apkUrl = asset.optString("browser_download_url")
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        connection.disconnect()
+                    }
+                } catch (e: Exception) {
+                    failure = true
+                }
+                val latestTag = tag
+                val downloadUrl = apkUrl
+                mainHandler.post {
+                    if (isFinishing || isDestroyed) return@post
+                    when {
+                        failure || latestTag == null -> if (manual) {
+                            Toast.makeText(
+                                this, R.string.update_error, Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        downloadUrl.isNullOrEmpty() -> if (manual) {
+                            Toast.makeText(
+                                this, R.string.update_no_apk, Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        isNewerVersion(latestTag) -> showUpdateDialog(latestTag, downloadUrl)
+                        manual -> Toast.makeText(
+                            this, R.string.update_up_to_date, Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            // Actividad cerrándose: nada que hacer.
+        }
+    }
+
+    /** Versión instalada (versionName del manifiesto). */
+    private fun installedVersionName(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "0"
+    } catch (e: Exception) {
+        "0"
+    }
+
+    /** Compara la etiqueta remota (v1.2) con la versión instalada (1.1.x). */
+    private fun isNewerVersion(tag: String): Boolean {
+        fun parts(value: String): List<Int> = value.trim()
+            .removePrefix("v").removePrefix("V")
+            .split('.')
+            .map { segment -> segment.takeWhile { it.isDigit() }.toIntOrNull() ?: 0 }
+        val remote = parts(tag)
+        val local = parts(installedVersionName())
+        for (i in 0 until maxOf(remote.size, local.size)) {
+            val r = remote.getOrElse(i) { 0 }
+            val l = local.getOrElse(i) { 0 }
+            if (r != l) return r > l
+        }
+        return false
+    }
+
+    private fun showUpdateDialog(tag: String, apkUrl: String) {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.update_available_title)
+            .setMessage(
+                getString(R.string.update_available_message, tag, installedVersionName())
+            )
+            .setPositiveButton(R.string.update_now) { _, _ -> downloadUpdate(apkUrl) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /**
+     * Descarga el APK de la release con barra de progreso y lo entrega al
+     * instalador. Todo el trabajo de red va en el hilo de fondo de la
+     * biblioteca; la UI solo recibe progreso por el handler principal.
+     */
+    private fun downloadUpdate(apkUrl: String) {
+        val density = resources.displayMetrics.density
+        val pad = (16 * density).toInt()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
+        }
+        val label = TextView(this).apply { text = getString(R.string.update_downloading) }
+        val progress = ProgressBar(
+            this, null, android.R.attr.progressBarStyleHorizontal
+        ).apply {
+            max = 100
+            progress = 0
+        }
+        container.addView(label)
+        container.addView(progress)
+        val dialog = AlertDialog.Builder(this)
+            .setView(container)
+            .setCancelable(false)
+            .create()
+        dialog.show()
+
+        try {
+            libraryExecutor.execute {
+                var error = false
+                val dir = File(cacheDir, "update").apply { mkdirs() }
+                val target = File(dir, "PDFast.apk")
+                try {
+                    val connection = URL(apkUrl).openConnection() as HttpURLConnection
+                    connection.connectTimeout = UPDATE_TIMEOUT_MS
+                    connection.readTimeout = UPDATE_TIMEOUT_MS
+                    connection.setRequestProperty("User-Agent", "PDFast")
+                    try {
+                        val total = connection.contentLength
+                        var downloaded = 0
+                        var lastPercent = -1
+                        val buffer = ByteArray(64 * 1024)
+                        connection.inputStream.use { input ->
+                            FileOutputStream(target).use { out ->
+                                while (true) {
+                                    val read = input.read(buffer)
+                                    if (read < 0) break
+                                    out.write(buffer, 0, read)
+                                    downloaded += read
+                                    if (total > 0) {
+                                        val percent = (downloaded * 100L / total).toInt()
+                                        if (percent != lastPercent) {
+                                            lastPercent = percent
+                                            mainHandler.post { progress.progress = percent }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        connection.disconnect()
+                    }
+                } catch (e: Exception) {
+                    error = true
+                }
+                mainHandler.post {
+                    dialog.dismiss()
+                    if (isFinishing || isDestroyed) return@post
+                    if (error) {
+                        Toast.makeText(
+                            this, R.string.update_error, Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        installUpdate(target)
+                    }
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            dialog.dismiss()
+        }
+    }
+
+    /** Valida el APK descargado y abre el instalador del sistema. */
+    private fun installUpdate(file: File) {
+        val info = packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+        if (info == null || info.packageName != packageName) {
+            Toast.makeText(this, R.string.update_invalid_apk, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val uri = Uri.parse("content://$packageName.apkprovider/PDFast.apk")
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, ApkFileProvider.MIME_APK)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            Toast.makeText(this, R.string.update_install_error, Toast.LENGTH_SHORT).show()
+        }
     }
 
     /**
@@ -2232,6 +2475,11 @@ class MainActivity : Activity() {
         private const val HEADER_TAG = "library_header"
         private const val PDF_TAG = "library_pdf"
         private const val GRID_TAG = "library_grid"
+
+        // Actualización desde GitHub: release "latest" del repositorio oficial.
+        private const val UPDATE_API_URL =
+            "https://api.github.com/repos/Acd212/PDFast/releases/latest"
+        private const val UPDATE_TIMEOUT_MS = 15000
 
         // Ancho de render de las miniaturas de portada (px).
         private const val THUMBNAIL_TARGET_WIDTH_PX = 240
