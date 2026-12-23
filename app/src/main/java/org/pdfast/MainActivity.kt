@@ -7,15 +7,18 @@ import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
 import android.text.InputType
+import android.util.Log
 import android.util.LruCache
 import android.view.GestureDetector
 import android.view.Gravity
@@ -46,11 +49,19 @@ import java.io.FileOutputStream
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.KeyStore
+import java.security.cert.CertificateException
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONObject
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
 
 /**
  * Actividad principal y única de PDFast (framework puro, sin AndroidX).
@@ -1199,6 +1210,7 @@ class MainActivity : Activity() {
                         connection.disconnect()
                     }
                 } catch (e: Exception) {
+                    Log.e(TAG, "No se pudo consultar la última release", e)
                     failure = true
                 }
                 val latestTag = tag
@@ -1299,6 +1311,13 @@ class MainActivity : Activity() {
                     connection.connectTimeout = UPDATE_TIMEOUT_MS
                     connection.readTimeout = UPDATE_TIMEOUT_MS
                     connection.setRequestProperty("User-Agent", "PDFast")
+                    // El CDN de descargas usa una cadena Let's Encrypt cuya
+                    // raíz no está en Android 6: añadirla para el handshake.
+                    if (connection is HttpsURLConnection) {
+                        updateSslContext()?.let { context ->
+                            connection.sslSocketFactory = context.socketFactory
+                        }
+                    }
                     try {
                         val total = connection.contentLength
                         var downloaded = 0
@@ -1325,6 +1344,7 @@ class MainActivity : Activity() {
                         connection.disconnect()
                     }
                 } catch (e: Exception) {
+                    Log.e(TAG, "No se pudo descargar la actualización", e)
                     error = true
                 }
                 mainHandler.post {
@@ -1344,14 +1364,87 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Valida el APK descargado y abre el instalador del sistema. */
+    /**
+     * Contexto TLS para la descarga: CAs del sistema más la raíz ISRG X1
+     * empaquetada (Android 6 no la incluye y el CDN de GitHub la usa).
+     * Null si no se puede construir: se usará el TLS por defecto.
+     */
+    private fun updateSslContext(): SSLContext? {
+        return try {
+            val systemFactory = TrustManagerFactory.getInstance(
+                TrustManagerFactory.getDefaultAlgorithm()
+            )
+            systemFactory.init(null as KeyStore?)
+            val system = systemFactory.trustManagers
+                .filterIsInstance<X509TrustManager>().firstOrNull() ?: return null
+
+            val certificate = resources.openRawResource(R.raw.isrg_root_x1).use {
+                CertificateFactory.getInstance("X.509").generateCertificate(it)
+            }
+            val extraStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+                load(null, null)
+                setCertificateEntry("isrg-root-x1", certificate)
+            }
+            val extraFactory = TrustManagerFactory.getInstance(
+                TrustManagerFactory.getDefaultAlgorithm()
+            ).apply { init(extraStore) }
+            val extra = extraFactory.trustManagers
+                .filterIsInstance<X509TrustManager>().firstOrNull() ?: return null
+
+            val combined = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {
+                    system.checkClientTrusted(chain, authType)
+                }
+
+                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+                    try {
+                        system.checkServerTrusted(chain, authType)
+                    } catch (e: CertificateException) {
+                        extra.checkServerTrusted(chain, authType)
+                    }
+                }
+
+                override fun getAcceptedIssuers(): Array<X509Certificate> =
+                    system.acceptedIssuers + extra.acceptedIssuers
+            }
+            SSLContext.getInstance("TLS").apply { init(null, arrayOf(combined), null) }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Valida el APK descargado (mismo paquete y misma firma que la app
+     * instalada) y abre el instalador del sistema.
+     */
     private fun installUpdate(file: File) {
-        val info = packageManager.getPackageArchiveInfo(file.absolutePath, 0)
-        if (info == null || info.packageName != packageName) {
+        val archiveInfo = packageManager.getPackageArchiveInfo(
+            file.absolutePath, PackageManager.GET_SIGNATURES
+        )
+        val installedInfo = try {
+            packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
+        } catch (e: Exception) {
+            null
+        }
+        val samePackage = archiveInfo?.packageName == packageName
+        val sameSignature = archiveInfo?.signatures?.firstOrNull()?.toCharsString() ==
+            installedInfo?.signatures?.firstOrNull()?.toCharsString()
+        if (!samePackage || !sameSignature) {
             Toast.makeText(this, R.string.update_invalid_apk, Toast.LENGTH_SHORT).show()
             return
         }
-        val uri = Uri.parse("content://$packageName.apkprovider/PDFast.apk")
+        // Android 6 solo instala desde file://, y el instalador (otra app)
+        // no puede leer la caché privada: se copia a la caché externa, que
+        // sí es legible con su permiso de almacenamiento. Desde Android 7
+        // está prohibido file:// y se usa el proveedor propio por content://.
+        val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            Uri.parse("content://$packageName.apkprovider/PDFast.apk")
+        } else {
+            val externalDir = File(externalCacheDir ?: cacheDir, "update").apply { mkdirs() }
+            val externalFile = File(externalDir, "PDFast.apk")
+            file.copyTo(externalFile, overwrite = true)
+            Uri.fromFile(externalFile)
+        }
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, ApkFileProvider.MIME_APK)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -2475,6 +2568,8 @@ class MainActivity : Activity() {
         private const val HEADER_TAG = "library_header"
         private const val PDF_TAG = "library_pdf"
         private const val GRID_TAG = "library_grid"
+
+        private const val TAG = "PDFast"
 
         // Actualización desde GitHub: release "latest" del repositorio oficial.
         private const val UPDATE_API_URL =
