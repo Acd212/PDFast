@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Tarjeta de PDF en el modo tarjetas: miniatura de portada arriba y
+     nombre + carpeta/origen debajo. El ancho lo da la fila (weight 1),
+     anadida desde codigo; el click lo pone el adaptador. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="0dp"
+    android:layout_height="wrap_content"
+    android:layout_margin="4dp"
+    android:layout_weight="1"
+    android:background="@drawable/bg_card"
+    android:clickable="true"
+    android:focusable="false"
+    android:orientation="vertical"
+    android:padding="8dp">
+
+    <FrameLayout
+        android:layout_width="match_parent"
+        android:layout_height="120dp"
+        android:background="@drawable/bg_thumb">
+
+        <ImageView
+            android:id="@+id/libraryCardThumb"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:importantForAccessibility="no"
+            android:padding="4dp"
+            android:scaleType="fitCenter" />
+
+        <ImageView
+            android:id="@+id/libraryCardPlaceholder"
+            android:layout_width="32dp"
+            android:layout_height="32dp"
+            android:layout_gravity="center"
+            android:importantForAccessibility="no"
+            android:src="@drawable/ic_pdf"
+            android:tint="@color/accent" />
+
+        <ImageButton
+            android:id="@+id/libraryCardFavoriteButton"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:layout_gravity="top|end"
+            android:background="@drawable/bg_icon_button"
+            android:contentDescription="@string/favorite_add"
+            android:focusable="false"
+            android:padding="13dp"
+            android:src="@drawable/ic_star_outline"
+            android:tint="@color/selector_icon" />
+    </FrameLayout>
+
+    <TextView
+        android:id="@+id/libraryCardTitle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:ellipsize="end"
+        android:fontFamily="sans-serif-medium"
+        android:maxLines="2"
+        android:textColor="@color/text_primary"
+        android:textSize="13sp" />
+
+    <TextView
+        android:id="@+id/libraryCardSubtitle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:ellipsize="end"
+        android:maxLines="1"
+        android:textColor="@color/text_secondary"
+        android:textSize="11sp" />
+</LinearLayout>

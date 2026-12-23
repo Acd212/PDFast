@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Biblioteca: tres libros en una estantería (el último inclinado).
+     Vector 24dp sin tint propio: se tinta desde el layout/vista. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M3.5,20.2h17v1.8h-17zM5,3.5h3.8v16.7H5zM10,6h3.8v14.2H10zM15.2,20.2l1.2,-15.9h3.8l-1.2,15.9z" />
+</vector>

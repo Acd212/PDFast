@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Índice: lista con viñetas. Vector 24dp sin tint propio. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M3,5h4v4H3zM9,6h12v2H9zM3,11h4v4H3zM9,12h12v2H9zM3,17h4v4H3zM9,18h12v2H9z" />
+</vector>

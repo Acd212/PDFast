@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Tokens de color del tema oscuro cálido de PDFast (content-first).
+     Los layouts y drawables deben referenciar estos nombres, nunca
+     colores hardcodeados. Contrastes aprox.: text_primary/bg_dark ~15:1,
+     text_secondary/surface ~9:1, accent_dark/accent ~9:1,
+     text_primary/bar_bg (95% opaco) ~14:1, accent/bar_bg ~8:1. -->
+<resources>
+    <color name="bg_dark">#0F1115</color>
+    <color name="bg_deep">#0B0C10</color>
+    <color name="surface">#171B22</color>
+    <color name="surface_alt">#1F2530</color>
+    <color name="divider">#2A313D</color>
+    <color name="text_primary">#F4F1EA</color>
+    <color name="text_secondary">#B3BAC6</color>
+    <color name="text_muted">#8D96A5</color>
+    <color name="accent">#E8B25C</color>
+    <color name="accent_dark">#1E1608</color>
+    <color name="accent_pressed">#F2C377</color>
+    <color name="accent_soft">#26E8B25C</color>
+    <color name="danger">#F28B82</color>
+    <color name="bar_bg">#F2171B22</color>
+    <color name="ripple">#33FFFFFF</color>
+    <color name="border">#3A4352</color>
+
+    <!-- Alias de nombres usados por layouts anteriores. -->
+    <color name="list_divider">@color/divider</color>
+    <color name="header_bg">@color/surface</color>
+</resources>

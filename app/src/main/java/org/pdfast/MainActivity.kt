@@ -1,0 +1,2244 @@
+package org.pdfast
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.ColorStateList
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.DocumentsContract
+import android.text.InputType
+import android.util.LruCache
+import android.view.GestureDetector
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.LayoutInflater
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.webkit.WebView
+import android.widget.BaseAdapter
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.PopupMenu
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import java.io.File
+import java.lang.ref.WeakReference
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Actividad principal y única de PDFast (framework puro, sin AndroidX).
+ *
+ * Estados: EMPTY (biblioteca inicial), LOADING, READING y ERROR.
+ * Al arrancar siempre se muestra la biblioteca; el último PDF ya no se reabre
+ * solo (si se toca y es el `prefs.lastUri`, se restaura su página y zoom).
+ * La rotación no recrea la actividad (`configChanges` en el manifest): al
+ * cambiar el tamaño de la vista se re-renderiza la página a un nuevo ancho
+ * conservando página y zoom relativo.
+ * Con zoom ~1, deslizar sobre la página en el eje del documento (horizontal
+ * o vertical, persistido por PDF en Prefs y heredado del global) cambia de
+ * página; la alternativa accesible (botones, volumen y saltador) se mantiene.
+ */
+class MainActivity : Activity() {
+
+    private enum class State {
+        EMPTY,
+        LOADING,
+        READING,
+        ERROR
+    }
+
+    // Fila de la lista de la biblioteca: cabecera de sección o PDF.
+    private enum class LibraryRowType {
+        HEADER,
+        PDF
+    }
+
+    private data class LibraryItem(
+        val type: LibraryRowType,
+        val title: String,
+        val subtitle: String = "",
+        val uri: String? = null,
+        /** URI de árbol de su carpeta; null en filas de Recientes. */
+        val folderUri: String? = null,
+        val isRecent: Boolean = false,
+        val isFavorite: Boolean = false
+    )
+
+    // Fila de presentación de la biblioteca para el ListView: en modo LIST
+    // cada item lógico es una cabecera o un PDF; en modo CARDS los PDFs
+    // consecutivos de una sección forman filas Grid de varias columnas.
+    private sealed class LibraryRow {
+        data class Header(val title: String) : LibraryRow()
+        data class Pdf(val item: LibraryItem) : LibraryRow()
+        data class Grid(val cells: List<LibraryItem?>) : LibraryRow()
+    }
+
+    // Vistas de una tarjeta (modo CARDS), guardadas en el tag de la tarjeta
+    // para reutilizarlas al reciclar filas sin buscarlas de nuevo.
+    private class CardHolder(
+        val thumb: ImageView,
+        val placeholder: ImageView,
+        val favoriteButton: ImageButton,
+        val title: TextView,
+        val subtitle: TextView
+    )
+
+    private lateinit var prefs: Prefs
+    private lateinit var pdfController: PdfDocumentController
+    private lateinit var comicController: ComicDocumentController
+
+    // Fuente activa del documento abierto (PDF o CBZ).
+    private lateinit var controller: PageSource
+
+    private lateinit var pageView: PdfPageView
+    private lateinit var emptyLayout: LinearLayout
+    private lateinit var loadingText: TextView
+    private lateinit var renderErrorText: TextView
+    private lateinit var errorLayout: LinearLayout
+    private lateinit var errorText: TextView
+    private lateinit var bottomBar: LinearLayout
+    private lateinit var previousButton: ImageButton
+    private lateinit var nextButton: ImageButton
+    private lateinit var pageIndicator: TextView
+    private lateinit var fitModeButton: Button
+    private lateinit var fullscreenButton: ImageButton
+    private lateinit var readerOptionsButton: ImageButton
+    private lateinit var openAnotherButton: ImageButton
+    private lateinit var libraryAddButton: ImageButton
+
+    // Modo continuo: tira de páginas en un ScrollView con carga bajo demanda.
+    // Solo hay UNA petición de página en vuelo: el controlador invalida la
+    // anterior con cada requestPage, así que se piden de una en una.
+    private lateinit var continuousScroll: ScrollView
+    private lateinit var continuousPages: LinearLayout
+    private val continuousViews = mutableListOf<ImageView>()
+    private var continuousAspects = FloatArray(0)
+    private val continuousPending = ArrayDeque<Int>()
+    private var continuousInFlight = -1
+
+    // Lector EPUB: se muestra en un WebView y se navega por capítulos del
+    // spine. lastPage se reutiliza como capítulo recordado.
+    private lateinit var epubWebView: WebView
+    private var epubBook: EpubBook? = null
+    private var epubChapterIndex = 0
+
+    // Nombre visible del documento en lectura (para marcar favorito si no
+    // hay nombre guardado se consulta el proveedor); se limpia al cerrar.
+    private var currentDocumentName: String = ""
+
+    // Último modo pantalla completa aplicado a las barras del sistema.
+    private var isFullscreenApplied: Boolean = false
+
+    // Biblioteca (estado EMPTY): lista, vacio centrado, busqueda y escaneo.
+    private lateinit var libraryList: ListView
+    private lateinit var libraryEmptyLayout: LinearLayout
+    private lateinit var libraryEmptyText: TextView
+    private lateinit var libraryScanningLayout: LinearLayout
+    private lateinit var libraryAdapter: LibraryAdapter
+    private lateinit var libraryExecutor: ExecutorService
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val scanGeneration = AtomicInteger(0)
+    private var libraryScannedPdfs: List<ScannedPdf> = emptyList()
+    private var libraryFolderNames: Map<String, String> = emptyMap()
+    private var libraryInaccessibleFolders: Set<String> = emptySet()
+    private val libraryItems = mutableListOf<LibraryItem>()
+    private val libraryRows = mutableListOf<LibraryRow>()
+
+    // Miniaturas de portada de las tarjetas: caché LRU en memoria (byteCount
+    // como tamaño, tope de 1/16 de la RAM del proceso acotado a 2-12 MiB),
+    // URIs en vuelo (una sola petición por PDF) y vistas ligadas débiles a
+    // las que aplicar la miniatura cuando llegue (las filas se reciclan).
+    private val thumbCache: LruCache<String, Bitmap> = object : LruCache<String, Bitmap>(
+        (Runtime.getRuntime().maxMemory() / 16)
+            .coerceIn(2L * 1024 * 1024, 12L * 1024 * 1024)
+            .toInt()
+    ) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+    private val thumbInFlight = HashSet<String>()
+    private val boundThumbViews = ArrayList<WeakReference<ImageView>>()
+
+    private var state: State = State.EMPTY
+    private var currentPage: Int = 0
+
+    // Barra inferior visible u oculta en lectura (toque simple sobre la página).
+    private var controlsVisible: Boolean = true
+
+    // Aviso de ayuda mostrado una sola vez por sesión al ocultar la barra.
+    private var controlsHintShown: Boolean = false
+
+    // Ancho de render usado en la última petición; detecta cambios por rotación.
+    private var lastTargetWidthPx: Int = 0
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // Pantalla encendida mientras se lee.
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        setContentView(R.layout.activity_main)
+
+        prefs = Prefs(this)
+        pdfController = PdfDocumentController(contentResolver)
+        comicController = ComicDocumentController(this)
+        controller = pdfController
+
+        pageView = findViewById(R.id.pageView)
+        emptyLayout = findViewById(R.id.emptyLayout)
+        loadingText = findViewById(R.id.loadingText)
+        renderErrorText = findViewById(R.id.renderErrorText)
+        errorLayout = findViewById(R.id.errorLayout)
+        errorText = findViewById(R.id.errorText)
+        bottomBar = findViewById(R.id.bottomBar)
+        previousButton = findViewById(R.id.previousButton)
+        nextButton = findViewById(R.id.nextButton)
+        pageIndicator = findViewById(R.id.pageIndicator)
+        fitModeButton = findViewById(R.id.fitModeButton)
+        fullscreenButton = findViewById(R.id.fullscreenButton)
+        readerOptionsButton = findViewById(R.id.readerOptionsButton)
+        openAnotherButton = findViewById(R.id.openAnotherButton)
+        libraryAddButton = findViewById(R.id.libraryAddButton)
+        continuousScroll = findViewById(R.id.continuousScroll)
+        continuousPages = findViewById(R.id.continuousPages)
+        continuousScroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            onContinuousScroll(scrollY)
+        }
+        epubWebView = findViewById(R.id.epubWebView)
+        epubWebView.settings.apply {
+            // EPUB local de confianza: sin JavaScript y solo acceso a archivos.
+            javaScriptEnabled = false
+            allowFileAccess = true
+            builtInZoomControls = false
+            displayZoomControls = false
+            loadWithOverviewMode = false
+            useWideViewPort = false
+        }
+        // Fondo blanco: los EPUB suelen asumir papel claro para su texto.
+        epubWebView.setBackgroundColor(android.graphics.Color.WHITE)
+        // En EPUB la barra también se oculta con un toque simple: el
+        // detector escucha los eventos sin consumirlos (scroll y enlaces
+        // siguen funcionando).
+        val epubTapDetector = GestureDetector(
+            this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                    toggleControlsVisibility()
+                    return true
+                }
+            }
+        )
+        epubWebView.setOnTouchListener { _, event ->
+            epubTapDetector.onTouchEvent(event)
+            false
+        }
+        libraryList = findViewById(R.id.libraryList)
+        libraryEmptyLayout = findViewById(R.id.libraryEmptyLayout)
+        libraryEmptyText = findViewById(R.id.libraryEmptyText)
+        libraryScanningLayout = findViewById(R.id.libraryScanningLayout)
+
+        // Executor único para escanear la biblioteca (apagado en onDestroy).
+        libraryExecutor = Executors.newSingleThreadExecutor()
+        libraryAdapter = LibraryAdapter()
+        libraryList.adapter = libraryAdapter
+        libraryList.setOnItemClickListener { _, _, position, _ ->
+            onLibraryItemClick(position)
+        }
+        libraryList.setOnItemLongClickListener { _, _, position, _ ->
+            onLibraryItemLongClick(position)
+        }
+
+        libraryAddButton.setOnClickListener { showAddDocumentOptions() }
+        openAnotherButton.setOnClickListener { closeDocument() }
+        findViewById<Button>(R.id.errorOpenButton).setOnClickListener { launchPdfPicker() }
+        findViewById<Button>(R.id.errorLibraryButton).setOnClickListener { closeDocument() }
+        findViewById<ImageButton>(R.id.settingsButton)
+            .setOnClickListener { showSettingsDialog() }
+        previousButton.setOnClickListener { goToPage(currentPage - 1) }
+        nextButton.setOnClickListener { goToPage(currentPage + 1) }
+        pageIndicator.setOnClickListener { showGoToPageDialog() }
+        fitModeButton.setOnClickListener { view -> showFitModeMenu(view) }
+        fullscreenButton.setOnClickListener { toggleFullscreenReading() }
+        updateFullscreenButton()
+        // Las acciones del lector (favorito, orientación, deslizamiento,
+        // compartir y volver) se agrupan en un solo menú.
+        readerOptionsButton.setOnClickListener { showReaderOptionsDialog() }
+
+        // Persistir el zoom en cuanto termina un gesto (onPause también lo guarda).
+        pageView.onZoomChangedListener = { zoom ->
+            if (state == State.READING) {
+                prefs.lastZoom = zoom
+            }
+        }
+
+        // Al rotar cambia el ancho útil: re-renderizar conservando zoom relativo.
+        pageView.onSizeChangedListener = { _, _ -> onPageViewResized() }
+
+        // Toque simple sobre la página (en lectura): mostrar/ocultar la barra.
+        // El GestureDetector distingue el toque de un arrastre/pan y del doble toque.
+        pageView.onSingleTapListener = { toggleControlsVisibility() }
+
+        // Eje de deslizamiento por defecto (el global guardado) y cambio de
+        // página por gesto; al abrir cada PDF se aplica el suyo (ver
+        // applySwipeOrientationForDocument).
+        pageView.setSwipeHorizontal(prefs.swipeOrientation == Prefs.SWIPE_HORIZONTAL)
+        pageView.onPageSwipeListener = { forward ->
+            if (state == State.READING) {
+                pageView.prepareEnterFromEdge(forward)
+                goToPage(if (forward) currentPage + 1 else currentPage - 1)
+            }
+        }
+
+        // La altura real de la barra puede cambiar (medida, indicador en dos
+        // líneas...): al cambiar, reaplicar el inset exacto en PdfPageView.
+        // Aquí no se toca la visibilidad (eso lo hace applyControlsVisibility),
+        // así no hay bucle entre visibilidad, layout e inset.
+        bottomBar.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
+            val insetPx = if (state == State.READING && controlsVisible &&
+                bottomBar.visibility == View.VISIBLE
+            ) {
+                bottom - top
+            } else {
+                0
+            }
+            pageView.setBottomInset(insetPx)
+        }
+
+        // Modo de ajuste guardado, aplicado antes de abrir cualquier documento.
+        pageView.setFitMode(fitModeFromPrefs())
+        updateFitModeButton()
+
+        // Al arrancar siempre se muestra la biblioteca (EMPTY): ya no se
+        // reabre el último PDF automáticamente. El escaneo va en segundo plano.
+        setState(State.EMPTY)
+        rebuildLibraryItems()
+        refreshLibrary()
+    }
+
+    // ------------------------------------------------------------------
+    // Apertura de documentos (SAF)
+    // ------------------------------------------------------------------
+
+    private fun launchPdfPicker() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            // */* + lista de MIME: PDF y cómics CBZ (el proveedor de
+            // almacenamiento a veces etiqueta el CBZ como zip u octet-stream).
+            type = "*/*"
+            putExtra(
+                Intent.EXTRA_MIME_TYPES,
+                arrayOf(
+                    "application/pdf",
+                    "application/vnd.comicbook+zip",
+                    "application/x-cbz",
+                    "application/zip",
+                    "application/epub+zip"
+                )
+            )
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            )
+        }
+        try {
+            startActivityForResult(intent, REQUEST_OPEN_PDF)
+        } catch (e: ActivityNotFoundException) {
+            showOpenError(getString(R.string.error_no_picker))
+        }
+    }
+
+    /** Selector de carpeta (SAF árbol) para añadirla a la biblioteca. */
+    private fun launchFolderPicker() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            )
+        }
+        try {
+            startActivityForResult(intent, REQUEST_OPEN_FOLDER)
+        } catch (e: ActivityNotFoundException) {
+            Toast.makeText(this, R.string.error_no_picker, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+
+        when (requestCode) {
+            REQUEST_OPEN_PDF -> {
+                val uri = data?.data ?: return
+                // Permiso persistente: sin esto el URI deja de servir tras reiniciar.
+                takePersistablePermission(uri)
+                openDocument(
+                    uri = uri,
+                    restorePage = 0,
+                    restoreZoom = Prefs.DEFAULT_ZOOM,
+                    isAutomaticReopen = false,
+                    displayName = queryDisplayName(uri) ?: uri.toString()
+                )
+            }
+            REQUEST_OPEN_FOLDER -> {
+                val uri = data?.data ?: return
+                takePersistablePermission(uri)
+                if (prefs.addLibraryFolder(uri.toString())) {
+                    refreshLibrary()
+                } else {
+                    // Ya estaba: no duplicar, pero refrescar por si acaso.
+                    Toast.makeText(this, R.string.library_folder_already, Toast.LENGTH_SHORT).show()
+                    refreshLibrary()
+                }
+            }
+            else -> return
+        }
+    }
+
+    /**
+     * Toma el permiso persistente de lectura y, si el proveedor lo concede,
+     * también el de escritura (necesario para borrar desde la biblioteca).
+     * Si no hay escritura, el documento funciona igual en modo lectura.
+     */
+    private fun takePersistablePermission(uri: Uri) {
+        try {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+            return
+        } catch (e: Exception) {
+            // Sin permiso de escritura: intentar al menos el de lectura.
+        }
+        try {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        } catch (e: Exception) {
+            // Si el proveedor no lo concede, el documento sirve en esta sesión
+            // igualmente; simplemente puede no sobrevivir a un reinicio.
+        }
+    }
+
+    /** Nombre visible de un documento SAF, o null si no se puede consultar. */
+    private fun queryDisplayName(uri: Uri): String? {
+        val cursor = try {
+            contentResolver.query(
+                uri,
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null, null, null
+            )
+        } catch (e: Exception) {
+            null
+        } ?: return null
+        return cursor.use {
+            if (!it.moveToFirst()) {
+                null
+            } else {
+                val index = it.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                if (index >= 0) it.getString(index)?.trim()?.ifEmpty { null } else null
+            }
+        }
+    }
+
+    /**
+     * Abre un documento y lo lleva a la pantalla de lectura.
+     * [restorePage]/[restoreZoom]: al tocar en la biblioteca el PDF que sigue
+     * siendo `prefs.lastUri` se restauran su página y zoom; en cualquier otro
+     * caso se empieza en la página 0 con zoom 1. [displayName] es el nombre
+     * visible para guardarlo en Recientes si la apertura tiene éxito.
+     * [isAutomaticReopen] queda sin uso desde la biblioteca, pero se conserva
+     * la firma por compatibilidad con el flujo anterior.
+     */
+    private fun openDocument(
+        uri: Uri,
+        restorePage: Int,
+        restoreZoom: Float,
+        isAutomaticReopen: Boolean,
+        displayName: String = ""
+    ) {
+        // Desvincular el bitmap visible ANTES de que el controlador recicle
+        // la caché del documento anterior (evita dibujar bitmaps reciclados).
+        pageView.setBitmap(null, true)
+        // Documento nuevo: la barra vuelve a mostrarse.
+        controlsVisible = true
+        renderErrorText.visibility = View.GONE
+
+        setState(State.LOADING)
+
+        // Elegir la fuente según el tipo de archivo: PDF (PdfRenderer) o
+        // cómic CBZ (ZIP de imágenes).
+        val docName = displayName.trim().ifEmpty {
+            queryDisplayName(uri) ?: uri.lastPathSegment ?: uri.toString()
+        }
+        if (isEpubName(docName)) {
+            openEpub(uri, displayName, restorePage)
+            return
+        }
+        controller = if (isComicName(docName)) comicController else pdfController
+
+        // Apertura síncrona y rápida: el trabajo pesado ocurre en el hilo del
+        // controlador; aquí solo se espera el resultado con timeout.
+        val result = controller.openWithResult(uri)
+
+        when (result) {
+            OpenResult.SUCCESS -> {
+                if (controller.pageCount <= 0) {
+                    handleOpenFailure(openErrorMessage(), isAutomaticReopen)
+                    return
+                }
+                prefs.lastUri = uri.toString()
+                // Recientes: el más nuevo primero, sin duplicados (máx. 8).
+                val recentName = displayName.trim().ifEmpty {
+                    queryDisplayName(uri) ?: uri.lastPathSegment ?: uri.toString()
+                }
+                prefs.addRecentPdf(uri.toString(), recentName)
+                currentDocumentName = recentName
+                // Modo guardado antes de pedir la página; luego el callback
+                // hace setBitmap(reset=true) y reaplica el zoom restaurado
+                // sobre la escala base de este modo.
+                pageView.setFitMode(fitModeFromPrefs())
+                updateFitModeButton()
+                currentPage = restorePage.coerceIn(0, controller.pageCount - 1)
+                prefs.lastPage = currentPage
+                prefs.lastZoom = restoreZoom.coerceIn(Prefs.MIN_ZOOM, Prefs.MAX_ZOOM)
+                setState(State.READING)
+                updatePageIndicatorAndButtons()
+                applySwipeOrientationForDocument(uri.toString())
+                if (isContinuousMode()) {
+                    buildContinuousPages()
+                } else {
+                    requestCurrentPage(
+                        resetZoom = true,
+                        applyZoomAfter = restoreZoom.coerceIn(Prefs.MIN_ZOOM, Prefs.MAX_ZOOM)
+                    )
+                }
+            }
+            OpenResult.PASSWORD_PROTECTED -> {
+                handleOpenFailure(getString(R.string.error_password), isAutomaticReopen)
+            }
+            OpenResult.ERROR -> {
+                handleOpenFailure(openErrorMessage(), isAutomaticReopen)
+            }
+        }
+    }
+
+    /**
+     * Fallo de apertura: se olvida solo el último documento (URI/página/zoom),
+     * NUNCA la biblioteca ni los recientes, y se muestra la pantalla de error
+     * (desde ahí se puede volver a la biblioteca o abrir otro archivo).
+     */
+    /**
+     * Abre un EPUB: lo descomprime en caché, lo muestra en el WebView y
+     * navega por capítulos (spine). Reutiliza lastPage como capítulo
+     * recordado, igual que la página de un PDF.
+     */
+    private fun openEpub(uri: Uri, displayName: String, restoreChapter: Int) {
+        val book = EpubDocument.open(this, uri)
+        if (book == null) {
+            handleOpenFailure(getString(R.string.error_open_epub), false)
+            return
+        }
+        epubBook = book
+        prefs.lastUri = uri.toString()
+        val recentName = displayName.trim().ifEmpty {
+            queryDisplayName(uri) ?: uri.lastPathSegment ?: uri.toString()
+        }
+        prefs.addRecentPdf(uri.toString(), recentName)
+        currentDocumentName = recentName
+        setState(State.READING)
+        epubChapterIndex = restoreChapter.coerceIn(0, book.chapters.size - 1)
+        loadEpubChapter(epubChapterIndex)
+    }
+
+    /** Carga un capítulo del EPUB en el WebView y actualiza barra/indicador. */
+    private fun loadEpubChapter(index: Int) {
+        val book = epubBook ?: return
+        val chapter = book.chapters.getOrNull(index) ?: return
+        epubChapterIndex = index
+        prefs.lastPage = index
+        val file = File(book.baseDir, chapter.href)
+        if (!file.isFile) return
+        epubWebView.loadUrl(Uri.fromFile(file).toString())
+        updatePageIndicatorAndButtons()
+    }
+
+    /** Índice del EPUB: elegir capítulo por título. */
+    private fun showEpubTocDialog() {
+        val book = epubBook ?: return
+        val titles = book.chapters.map { it.title }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.epub_toc)
+            .setSingleChoiceItems(titles, epubChapterIndex) { dialog, which ->
+                dialog.dismiss()
+                loadEpubChapter(which)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun handleOpenFailure(message: String, isAutomaticReopen: Boolean) {
+        prefs.clearLastDocument()
+        currentPage = 0
+        showOpenError(message)
+    }
+
+    private fun showOpenError(message: String) {
+        errorText.text = message
+        setState(State.ERROR)
+    }
+
+    // ------------------------------------------------------------------
+    // Lectura y navegación
+    // ------------------------------------------------------------------
+
+    private fun goToPage(index: Int) {
+        val book = epubBook
+        if (book != null) {
+            if (book.chapters.isNotEmpty()) {
+                loadEpubChapter(index.coerceIn(0, book.chapters.size - 1))
+            }
+            return
+        }
+        if (state != State.READING || !controller.isOpen) return
+        val target = index.coerceIn(0, (controller.pageCount - 1).coerceAtLeast(0))
+        if (isContinuousMode()) {
+            currentPage = target
+            prefs.lastPage = currentPage
+            updatePageIndicatorAndButtons()
+            scrollToContinuousPage(target)
+            ensureContinuousWindow(target)
+            return
+        }
+        if (target == currentPage && pageView.hasBitmap()) {
+            // En primera/última página la vista pudo quedar fuera de pantalla
+            // tras la salida animada: descartar la entrada pendiente y volver.
+            pageView.clearPendingEnter()
+            pageView.resetPosition()
+            updatePageIndicatorAndButtons()
+            return
+        }
+        currentPage = target
+        // El documento en pantalla es el último abierto: su página es la guardada.
+        prefs.lastPage = currentPage
+        updatePageIndicatorAndButtons()
+        // Nueva página: zoom de vuelta al ajuste del modo actual (zoom 1).
+        requestCurrentPage(resetZoom = true, applyZoomAfter = null)
+    }
+
+    /**
+     * Saltador de páginas: diálogo con un EditText numérico pre-rellenado.
+     * Al confirmar acota a 1..pageCount, ignora texto inválido/vacío y cierra
+     * el teclado. Enter/IME_ACTION_DONE también confirma.
+     */
+    private fun showGoToPageDialog() {
+        if (epubBook != null) {
+            showEpubTocDialog()
+            return
+        }
+        if (state != State.READING || controller.pageCount <= 0) return
+
+        val density = resources.displayMetrics.density
+        fun dp(value: Int): Int = (value * density + 0.5f).toInt()
+
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            gravity = Gravity.CENTER_HORIZONTAL
+            hint = getString(R.string.go_to_page_hint, controller.pageCount)
+            setSingleLine(true)
+            setText((currentPage + 1).toString())
+            // Fondo y padding propios del campo dentro del diálogo.
+            setBackgroundResource(R.drawable.bg_input)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            // Página actual preseleccionada: teclear sustituye, no concatena.
+            selectAll()
+        }
+
+        // Margen alrededor del campo: el diálogo no lo aporta por sí solo.
+        val container = FrameLayout(this).apply {
+            setPadding(dp(24), dp(8), dp(24), dp(4))
+            addView(input)
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.go_to_page)
+            .setView(container)
+            .setPositiveButton(R.string.go_to_page_confirm) { _, _ ->
+                confirmGoToPage(input)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+
+        // Enter o botón "hecho" del teclado = confirmar.
+        input.setOnEditorActionListener { _, actionId, event ->
+            val isEnter = event != null &&
+                event.keyCode == KeyEvent.KEYCODE_ENTER &&
+                event.action == KeyEvent.ACTION_DOWN
+            if (actionId == EditorInfo.IME_ACTION_DONE ||
+                actionId == EditorInfo.IME_ACTION_GO || isEnter
+            ) {
+                confirmGoToPage(input)
+                dialog.dismiss()
+                true
+            } else {
+                false
+            }
+        }
+
+        dialog.show()
+        // Foco al campo y teclado visible (el diálogo ya tiene ventana puesta).
+        input.requestFocus()
+        input.selectAll()
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    /** Parsea y aplica el número del saltador; ignora lo inválido sin crash. */
+    private fun confirmGoToPage(input: EditText) {
+        hideKeyboard(input)
+        val page = input.text?.toString()?.trim()?.toIntOrNull() ?: return
+        if (controller.pageCount <= 0) return
+        val bounded = page.coerceIn(1, controller.pageCount)
+        goToPage(bounded - 1)
+    }
+
+    private fun hideKeyboard(view: View) {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(view.windowToken, 0)
+    }
+
+    /**
+     * Pide el render de la página actual al ancho de la vista (acotado).
+     * - [resetZoom] true: la página nueva entra a zoom 1 (o a [applyZoomAfter]
+     *   si se está restaurando el zoom guardado).
+     * - [resetZoom] false: se conserva el zoom relativo (re-render por rotación).
+     */
+    private fun requestCurrentPage(resetZoom: Boolean, applyZoomAfter: Float?) {
+        if (state != State.READING || !controller.isOpen) return
+
+        val targetWidth = computeTargetWidthPx()
+        lastTargetWidthPx = targetWidth
+
+        controller.requestPage(currentPage, targetWidth) { bitmap ->
+            // El controlador solo invoca esto en el hilo principal y solo si
+            // la petición sigue vigente (generación).
+            if (bitmap == null) {
+                // La página vieja pudo quedarse fuera de pantalla tras la
+                // salida animada: que vuelva antes de seguir mostrándola.
+                pageView.clearPendingEnter()
+                pageView.resetPosition()
+                // Fallo de render: no crashear. Si ya había una página en
+                // pantalla se conserva; si no, se avisa sobre el fondo oscuro.
+                if (!pageView.hasBitmap()) {
+                    renderErrorText.visibility = View.VISIBLE
+                } else {
+                    renderErrorText.visibility = View.VISIBLE
+                }
+                return@requestPage
+            }
+            renderErrorText.visibility = View.GONE
+            pageView.setBitmap(bitmap, resetZoom)
+            if (applyZoomAfter != null) {
+                pageView.setZoom(applyZoomAfter)
+            }
+            updatePageIndicatorAndButtons()
+            // Precarga de las páginas vecinas para que el siguiente swipe sea
+            // inmediato; el controlador ignora las que ya estén en caché.
+            controller.prefetchAdjacent(currentPage, targetWidth)
+        }
+    }
+
+    private fun updatePageIndicatorAndButtons() {
+        val book = epubBook
+        if (book != null) {
+            val count = book.chapters.size
+            pageIndicator.text = if (count > 0) {
+                getString(R.string.chapter_of, epubChapterIndex + 1, count)
+            } else {
+                getString(R.string.page_placeholder)
+            }
+            previousButton.isEnabled = epubChapterIndex > 0
+            nextButton.isEnabled = epubChapterIndex < count - 1
+            return
+        }
+        if (controller.pageCount > 0) {
+            // Con ▾: el indicador es pulsable (saltador de páginas).
+            pageIndicator.text = getString(
+                R.string.go_to_page_short,
+                currentPage + 1,
+                controller.pageCount
+            )
+        } else {
+            pageIndicator.text = getString(R.string.go_to_page_placeholder)
+        }
+        previousButton.isEnabled = currentPage > 0
+        nextButton.isEnabled = currentPage < controller.pageCount - 1
+    }
+
+    /** Cierra el documento y vuelve a la biblioteca (sin salir de la app). */
+    private fun closeDocument() {
+        saveReadingPosition()
+        // Limpiar la vista antes de que el controlador recicle los bitmaps.
+        pageView.setBitmap(null, true)
+        controller.close()
+        currentPage = 0
+        currentDocumentName = ""
+        // EPUB: soltar el WebView y borrar la copia extraída.
+        if (::epubWebView.isInitialized) {
+            epubWebView.loadUrl("about:blank")
+        }
+        EpubDocument.close(epubBook)
+        epubBook = null
+        epubChapterIndex = 0
+        // La biblioteca vuelve a rotar libre (sin orientación forzada).
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        lastTargetWidthPx = 0
+        // Al volver a EMPTY se restablecen los controles visibles.
+        controlsVisible = true
+        renderErrorText.visibility = View.GONE
+        setState(State.EMPTY)
+        // Reescanear en fondo al volver: refleja cambios hechos en disco.
+        rebuildLibraryItems()
+        refreshLibrary()
+    }
+
+    // ------------------------------------------------------------------
+    // Biblioteca: escaneo de carpetas, lista y acciones
+    // ------------------------------------------------------------------
+
+    /**
+     * Reescanea las carpetas guardadas en segundo plano (nunca en main).
+     * Un contador de generación descarta resultados obsoletos: si se pide un
+     * escaneo nuevo antes de que termine el anterior, manda el último.
+     */
+    private fun refreshLibrary() {
+        if (!::libraryExecutor.isInitialized || libraryExecutor.isShutdown) return
+        val generation = scanGeneration.incrementAndGet()
+        val folders = prefs.libraryFolders
+        // Reflejar recientes ya (sin esperar al escaneo) y avisar de la búsqueda.
+        rebuildLibraryItems()
+        libraryScanningLayout.visibility = View.VISIBLE
+        updateLibraryEmptyVisibility(scanning = true)
+
+        val scanner = LibraryScanner(
+            applicationContext.contentResolver,
+            getString(R.string.library_folder_fallback)
+        )
+        try {
+            libraryExecutor.execute {
+                val outcome = try {
+                    scanner.scan(folders)
+                } catch (e: Exception) {
+                    ScanOutcome(emptyList(), emptyMap(), folders.toSet())
+                }
+                mainHandler.post {
+                    if (isDestroyed || generation != scanGeneration.get()) return@post
+                    libraryScannedPdfs = outcome.pdfs
+                    libraryFolderNames = outcome.folderNames
+                    libraryInaccessibleFolders = outcome.inaccessibleFolderUris
+                    libraryScanningLayout.visibility = View.GONE
+                    rebuildLibraryItems()
+                    updateLibraryEmptyVisibility(scanning = false)
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            libraryScanningLayout.visibility = View.GONE
+            updateLibraryEmptyVisibility(scanning = false)
+        }
+    }
+
+    /**
+     * Construye los items lógicos y las filas de presentación: sección
+     * "Favoritos" primero (sin repetirlos en Recientes), sección "Recientes"
+     * (hasta 8, con carpeta de origen si se conoce) excluyendo los favoritos
+     * y sección "Carpetas" con los PDFs escaneados ordenados por nombre. Una
+     * URI de recientes no se repite en Carpetas. Después se derivan
+     * [libraryRows]: en LIST cada item es una fila y en CARDS los PDFs
+     * consecutivos de cada sección se agrupan en filas Grid.
+     */
+    private fun rebuildLibraryItems() {
+        libraryItems.clear()
+
+        val favorites = prefs.favoritePdfs
+        val favUris = favorites.map { it.uri }.toSet()
+        val recents = prefs.recentPdfs
+        val recentUris = recents.map { it.uri }.toSet()
+        val scannedByUri = libraryScannedPdfs.associateBy { it.uri }
+
+        if (favorites.isNotEmpty()) {
+            libraryItems.add(
+                LibraryItem(
+                    LibraryRowType.HEADER,
+                    getString(R.string.library_favorites_section)
+                )
+            )
+            for (fav in favorites) {
+                val origin = scannedByUri[fav.uri]?.folderName
+                    ?: getString(R.string.library_favorite_origin)
+                libraryItems.add(
+                    LibraryItem(
+                        type = LibraryRowType.PDF,
+                        title = fav.name,
+                        subtitle = origin,
+                        uri = fav.uri,
+                        folderUri = null,
+                        isRecent = false,
+                        isFavorite = true
+                    )
+                )
+            }
+        }
+
+        val visibleRecents = recents.filter { it.uri !in favUris }
+        if (visibleRecents.isNotEmpty()) {
+            libraryItems.add(
+                LibraryItem(LibraryRowType.HEADER, getString(R.string.library_recent_section))
+            )
+            for (recent in visibleRecents) {
+                val origin = scannedByUri[recent.uri]?.folderName
+                    ?: getString(R.string.library_recent_origin)
+                libraryItems.add(
+                    LibraryItem(
+                        type = LibraryRowType.PDF,
+                        title = recent.name,
+                        subtitle = origin,
+                        uri = recent.uri,
+                        folderUri = null,
+                        isRecent = true,
+                        isFavorite = favUris.contains(recent.uri)
+                    )
+                )
+            }
+        }
+
+        val folderPdfs = libraryScannedPdfs.filter { it.uri !in recentUris }
+        if (folderPdfs.isNotEmpty()) {
+            libraryItems.add(
+                LibraryItem(LibraryRowType.HEADER, getString(R.string.library_folders_section))
+            )
+            for (pdf in folderPdfs) {
+                libraryItems.add(
+                    LibraryItem(
+                        type = LibraryRowType.PDF,
+                        title = pdf.name,
+                        subtitle = pdf.folderName,
+                        uri = pdf.uri,
+                        folderUri = pdf.folderUri,
+                        isRecent = false,
+                        isFavorite = favUris.contains(pdf.uri)
+                    )
+                )
+            }
+        }
+
+        libraryRows.clear()
+        if (prefs.libraryViewMode == Prefs.VIEW_MODE_CARDS) {
+            val columns = libraryGridColumns()
+            val pending = mutableListOf<LibraryItem>()
+            fun flushPending() {
+                if (pending.isEmpty()) return
+                for (chunk in pending.chunked(columns)) {
+                    val cells = chunk.toMutableList<LibraryItem?>()
+                    while (cells.size < columns) {
+                        cells.add(null)
+                    }
+                    libraryRows.add(LibraryRow.Grid(cells))
+                }
+                pending.clear()
+            }
+            for (item in libraryItems) {
+                if (item.type == LibraryRowType.HEADER) {
+                    flushPending()
+                    libraryRows.add(LibraryRow.Header(item.title))
+                } else {
+                    pending.add(item)
+                }
+            }
+            flushPending()
+        } else {
+            for (item in libraryItems) {
+                if (item.type == LibraryRowType.HEADER) {
+                    libraryRows.add(LibraryRow.Header(item.title))
+                } else {
+                    libraryRows.add(LibraryRow.Pdf(item))
+                }
+            }
+        }
+
+        if (::libraryAdapter.isInitialized) {
+            libraryAdapter.notifyDataSetChanged()
+        }
+        updateLibraryEmptyVisibility(
+            scanning = libraryScanningLayout.visibility == View.VISIBLE
+        )
+    }
+
+    // Columnas de la cuadrícula según el ancho útil en dp: una tarjeta cada
+    // ~180dp, entre 2 y 5 (5 en 1024dp, 3 en 600dp).
+    private fun libraryGridColumns(): Int {
+        val widthDp = resources.displayMetrics.widthPixels /
+            resources.displayMetrics.density
+        return (widthDp / 180).toInt().coerceIn(2, 5)
+    }
+
+    /**
+     * Pide la miniatura de portada de un PDF (sin bloquear la UI: el
+     * controlador renderiza en su único hilo y avisa en el principal). Una
+     * sola petición por URI mientras está en vuelo; si ya está en caché o
+     * en vuelo no se pide nada. Si llega con la actividad destruida, el
+     * bitmap se recicla sin cachear.
+     */
+    private fun requestThumbnail(uri: String) {
+        // EPUB: el WebView no da una portada barata; se deja el marcador.
+        if (isEpubName(uri)) return
+        if (thumbCache.get(uri) != null || uri in thumbInFlight) return
+        thumbInFlight.add(uri)
+        // La miniatura sale de la fuente que corresponda al tipo de archivo
+        // (cada una tiene su propio hilo; en la biblioteca no hay documento
+        // abierto, así que nunca compiten).
+        val source = if (isComicName(uri)) comicController else pdfController
+        source.requestThumbnail(Uri.parse(uri), THUMBNAIL_TARGET_WIDTH_PX) { bitmap ->
+            thumbInFlight.remove(uri)
+            if (bitmap == null) return@requestThumbnail
+            if (isDestroyed) {
+                bitmap.recycle()
+                return@requestThumbnail
+            }
+            thumbCache.put(uri, bitmap)
+            bindLoadedThumbnail(uri, bitmap)
+        }
+    }
+
+    /**
+     * Aplica una miniatura recién cargada a las celdas enlazadas que siguen
+     * mostrando ese URI (las filas se reciclan: el tag R.id.libraryCardThumb
+     * de cada ImageView dice qué URI muestra ahora). Las referencias débiles
+     * muertas se retiran durante el recorrido.
+     */
+    private fun bindLoadedThumbnail(uri: String, bitmap: Bitmap) {
+        val iterator = boundThumbViews.iterator()
+        while (iterator.hasNext()) {
+            val thumb = iterator.next().get()
+            if (thumb == null) {
+                iterator.remove()
+                continue
+            }
+            if (thumb.getTag(R.id.libraryCardThumb) == uri && !bitmap.isRecycled) {
+                thumb.setImageBitmap(bitmap)
+                (thumb.parent as? View)?.findViewById<View>(
+                    R.id.libraryCardPlaceholder
+                )?.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun updateLibraryEmptyVisibility(scanning: Boolean) {
+        if (!::libraryEmptyLayout.isInitialized) return
+        val showEmpty = libraryItems.isEmpty() && !scanning
+        libraryEmptyLayout.visibility = if (showEmpty) View.VISIBLE else View.GONE
+        if (showEmpty) {
+            // Si hay carpetas guardadas pero ninguna dio PDFs accesibles, avisar.
+            libraryEmptyText.text = if (
+                prefs.libraryFolders.isNotEmpty() && libraryInaccessibleFolders.isNotEmpty()
+            ) {
+                getString(R.string.library_no_access)
+            } else {
+                getString(R.string.library_empty)
+            }
+        }
+    }
+
+    /**
+     * Ajustes: modo de presentación de la biblioteca (lista o tarjetas).
+     * Sin mensaje: en API 23 un setMessage taparía las opciones. Al aceptar,
+     * solo si cambia el modo se guarda y se reconstruyen las filas.
+     */
+    /** Acciones del botón flotante de la biblioteca: carpeta o archivo. */
+    private fun showAddDocumentOptions() {
+        showOptionsDialog(
+            getString(R.string.library_add_actions),
+            listOf(
+                MenuOption(getString(R.string.library_add_folder), R.drawable.ic_folder_open) {
+                    launchFolderPicker()
+                },
+                MenuOption(getString(R.string.library_open_file), R.drawable.ic_pdf) {
+                    launchPdfPicker()
+                }
+            )
+        )
+    }
+
+    private fun showSettingsDialog() {
+        var selected = if (prefs.libraryViewMode == Prefs.VIEW_MODE_CARDS) 1 else 0
+        AlertDialog.Builder(this)
+            .setTitle(R.string.settings_title)
+            .setSingleChoiceItems(
+                arrayOf(
+                    getString(R.string.settings_view_mode_list),
+                    getString(R.string.settings_view_mode_cards)
+                ),
+                selected
+            ) { _, which ->
+                selected = which
+            }
+            .setPositiveButton(R.string.settings_accept) { _, _ ->
+                val newMode = if (selected == 1) {
+                    Prefs.VIEW_MODE_CARDS
+                } else {
+                    Prefs.VIEW_MODE_LIST
+                }
+                if (newMode != prefs.libraryViewMode) {
+                    prefs.libraryViewMode = newMode
+                    rebuildLibraryItems()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /**
+     * Tocar una fila de la lista: solo las filas Pdf abren (las Grid de
+     * tarjetas llaman directamente a [openLibraryItem] desde cada celda).
+     */
+    private fun onLibraryItemClick(position: Int) {
+        val row = libraryRows.getOrNull(position) ?: return
+        val item = (row as? LibraryRow.Pdf)?.item ?: return
+        openLibraryItem(item)
+    }
+
+    /** Abrir un PDF de la biblioteca; si sigue siendo el último, restaurar página/zoom. */
+    private fun openLibraryItem(item: LibraryItem) {
+        val uriString = item.uri ?: return
+        val uri = try {
+            Uri.parse(uriString)
+        } catch (e: Exception) {
+            return
+        }
+        val isLast = uriString == prefs.lastUri
+        openDocument(
+            uri = uri,
+            restorePage = if (isLast) prefs.lastPage else 0,
+            restoreZoom = if (isLast) prefs.lastZoom else Prefs.DEFAULT_ZOOM,
+            isAutomaticReopen = false,
+            displayName = item.title
+        )
+    }
+
+    /**
+     * Pulsación larga: en Recientes pregunta por quitar de recientes; en una
+     * carpeta pregunta por quitar la carpeta entera de la biblioteca.
+     * Devuelve true si la pulsación quedó consumida.
+     */
+    private fun onLibraryItemLongClick(position: Int): Boolean {
+        val row = libraryRows.getOrNull(position) ?: return false
+        val item = (row as? LibraryRow.Pdf)?.item ?: return false
+        return onLibraryPdfLongClick(item)
+    }
+
+    /**
+     * Pulsación larga sobre un PDF (lista o tarjeta de la cuadrícula): menú
+     * de acciones con compartir, favorito, quitar de recientes/carpeta y
+     * eliminar del almacenamiento.
+     */
+    private fun onLibraryPdfLongClick(item: LibraryItem): Boolean {
+        val uri = item.uri ?: return false
+        val options = mutableListOf<MenuOption>()
+        options.add(
+            MenuOption(getString(R.string.share_file), R.drawable.ic_share) {
+                shareDocument(uri, item.title)
+            }
+        )
+        options.add(
+            MenuOption(
+                getString(
+                    if (item.isFavorite) R.string.favorite_remove else R.string.favorite_add
+                ),
+                if (item.isFavorite) R.drawable.ic_star_filled else R.drawable.ic_star_outline
+            ) {
+                toggleFavorite(uri, item.title)
+            }
+        )
+        if (item.isRecent) {
+            options.add(
+                MenuOption(
+                    getString(R.string.library_remove_recent_action),
+                    R.drawable.ic_close
+                ) {
+                    showRemoveRecentDialog(item)
+                }
+            )
+        }
+        if (item.folderUri != null) {
+            options.add(
+                MenuOption(
+                    getString(R.string.library_remove_folder_action),
+                    R.drawable.ic_library
+                ) {
+                    showRemoveFolderDialog(item)
+                }
+            )
+        }
+        options.add(
+            MenuOption(getString(R.string.delete_file), R.drawable.ic_delete, danger = true) {
+                confirmDeleteDocument(item)
+            }
+        )
+        showOptionsDialog(getString(R.string.library_actions_title), options)
+        return true
+    }
+
+    /** Una acción de los menús de opciones (lector o biblioteca). */
+    private data class MenuOption(
+        val label: String,
+        val iconRes: Int,
+        val danger: Boolean = false,
+        val action: () -> Unit
+    )
+
+    /**
+     * Menú del lector: agrupa favorito, orientación, eje de deslizamiento,
+     * compartir y volver a la biblioteca. Se calcula al abrirlo, así que
+     * refleja siempre el estado actual del documento.
+     */
+    private fun showReaderOptionsDialog() {
+        if (state != State.READING) return
+        val uri = prefs.lastUri ?: return
+        val name = currentDocumentName.ifBlank {
+            queryDisplayName(Uri.parse(uri)) ?: uri
+        }
+        val isFav = prefs.isFavorite(uri)
+        if (epubBook != null) {
+            // En EPUB no hay página ni eje de deslizamiento: índice, orientación,
+            // favorito, compartir y volver.
+            showOptionsDialog(
+                getString(R.string.reader_options),
+                listOf(
+                    MenuOption(
+                        getString(if (isFav) R.string.favorite_remove else R.string.favorite_add),
+                        if (isFav) R.drawable.ic_star_filled else R.drawable.ic_star_outline
+                    ) { toggleFavorite(uri, name) },
+                    MenuOption(getString(R.string.epub_toc), R.drawable.ic_toc) {
+                        showEpubTocDialog()
+                    },
+                    MenuOption(
+                        getString(R.string.orientation_change),
+                        R.drawable.ic_screen_rotation
+                    ) { toggleReadingOrientation() },
+                    MenuOption(getString(R.string.share_file), R.drawable.ic_share) {
+                        shareDocument(uri, name)
+                    }
+                )
+            )
+            return
+        }
+        val vertical = prefs.swipeOrientationFor(uri) == Prefs.SWIPE_VERTICAL
+        val options = listOf(
+            MenuOption(
+                getString(if (isFav) R.string.favorite_remove else R.string.favorite_add),
+                if (isFav) R.drawable.ic_star_filled else R.drawable.ic_star_outline
+            ) { toggleFavorite(uri, name) },
+            MenuOption(getString(R.string.orientation_change), R.drawable.ic_screen_rotation) {
+                toggleReadingOrientation()
+            },
+            MenuOption(
+                getString(
+                    if (vertical) R.string.swipe_direction_vertical
+                    else R.string.swipe_direction_horizontal
+                ),
+                if (vertical) R.drawable.ic_swipe_vertical else R.drawable.ic_swipe_horizontal
+            ) { toggleSwipeDirectionForCurrentDocument() },
+            MenuOption(
+                getString(R.string.view_mode_menu) + ": " + getString(
+                    if (isContinuousMode()) {
+                        R.string.view_mode_page
+                    } else {
+                        R.string.view_mode_continuous
+                    }
+                ),
+                if (isContinuousMode()) {
+                    R.drawable.ic_view_page
+                } else {
+                    R.drawable.ic_view_continuous
+                }
+            ) { toggleReadingViewMode() },
+            MenuOption(getString(R.string.share_file), R.drawable.ic_share) {
+                shareDocument(uri, name)
+            }
+        )
+        showOptionsDialog(getString(R.string.reader_options), options)
+    }
+
+    /** Diálogo de acciones con filas icono + texto (sin RecyclerView). */
+    private fun showOptionsDialog(title: String, options: List<MenuOption>) {
+        val adapter = object : BaseAdapter() {
+            override fun getCount(): Int = options.size
+
+            override fun getItem(position: Int): Any = options[position]
+
+            override fun getItemId(position: Int): Long = position.toLong()
+
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val view = convertView ?: LayoutInflater.from(this@MainActivity)
+                    .inflate(R.layout.item_menu_option, parent, false)
+                val option = options[position]
+                val icon = view.findViewById<ImageView>(R.id.menuOptionIcon)
+                icon.setImageResource(option.iconRes)
+                icon.imageTintList = ColorStateList.valueOf(
+                    resources.getColor(
+                        if (option.danger) R.color.danger else R.color.text_secondary
+                    )
+                )
+                val text = view.findViewById<TextView>(R.id.menuOptionText)
+                text.text = option.label
+                if (option.danger) {
+                    text.setTextColor(resources.getColor(R.color.danger))
+                }
+                return view
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setAdapter(adapter) { _, which -> options[which].action() }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /**
+     * Comparte el documento con otra app: ACTION_SEND con la URI y permiso
+     * de lectura temporal para el destino (no hace falta INTERNET ni
+     * permisos de almacenamiento).
+     */
+    // ------------------------------------------------------------------
+    // Modo continuo (scroll vertical con carga bajo demanda)
+    // ------------------------------------------------------------------
+
+    private fun isContinuousMode(): Boolean =
+        prefs.readingViewMode == Prefs.READING_MODE_CONTINUOUS
+
+    /**
+     * Muestra el lector EPUB (WebView), la página única o la tira continua
+     * según el documento, el modo y el estado.
+     */
+    private fun applyReadingViewMode() {
+        if (!::continuousScroll.isInitialized) return
+        val epub = epubBook != null && state == State.READING
+        if (::epubWebView.isInitialized) {
+            epubWebView.visibility = if (epub) View.VISIBLE else View.GONE
+        }
+        val continuous = isContinuousMode() && state == State.READING && !epub
+        continuousScroll.visibility = if (continuous) View.VISIBLE else View.GONE
+        pageView.visibility = if (continuous || epub) View.GONE else View.VISIBLE
+        fitModeButton.visibility = if (continuous || epub) View.GONE else View.VISIBLE
+        if (!continuous) {
+            continuousPages.removeAllViews()
+            continuousViews.clear()
+            continuousPending.clear()
+            continuousInFlight = -1
+        }
+    }
+
+    /**
+     * Construye una ImageView por página con altura provisional; al cargar
+     * cada página se ajusta su alto al aspecto real (se recuerda para no
+     * saltar al recargar). Mantiene la página actual en pantalla.
+     */
+    private fun buildContinuousPages() {
+        continuousPages.removeAllViews()
+        continuousViews.clear()
+        continuousPending.clear()
+        continuousInFlight = -1
+        val count = controller.pageCount
+        continuousAspects = FloatArray(count)
+        if (count <= 0) return
+        val width = computeTargetWidthPx()
+        val provisionalHeight = (width * DEFAULT_PAGE_ASPECT).toInt().coerceAtLeast(1)
+        for (i in 0 until count) {
+            val image = ImageView(this)
+            image.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                provisionalHeight
+            ).apply { bottomMargin = (4 * resources.displayMetrics.density).toInt() }
+            image.scaleType = ImageView.ScaleType.FIT_CENTER
+            image.setBackgroundColor(resources.getColor(R.color.bg_deep))
+            image.contentDescription = getString(R.string.page_of, i + 1, count)
+            image.setOnClickListener { toggleControlsVisibility() }
+            continuousPages.addView(image)
+            continuousViews.add(image)
+        }
+        continuousScroll.scrollTo(0, 0)
+        continuousScroll.post {
+            if (!isContinuousMode() || state != State.READING) return@post
+            scrollToContinuousPage(currentPage)
+            ensureContinuousWindow(currentPage)
+        }
+    }
+
+    private fun scrollToContinuousPage(index: Int) {
+        val child = continuousViews.getOrNull(index) ?: return
+        continuousScroll.scrollTo(0, child.top)
+    }
+
+    /** Sigue la página visible al hacer scroll y mantiene cargada la ventana. */
+    private fun onContinuousScroll(scrollY: Int) {
+        if (state != State.READING || !isContinuousMode()) return
+        var firstVisible = 0
+        for (i in continuousViews.indices) {
+            if (continuousViews[i].bottom >= scrollY) {
+                firstVisible = i
+                break
+            }
+        }
+        if (firstVisible != currentPage) {
+            currentPage = firstVisible
+            prefs.lastPage = currentPage
+            updatePageIndicatorAndButtons()
+        }
+        ensureContinuousWindow(firstVisible)
+    }
+
+    /**
+     * Ventana de ±2 páginas alrededor del centro: descarga las de fuera y
+     * encola las de dentro de la más cercana al centro hacia fuera.
+     */
+    private fun ensureContinuousWindow(center: Int) {
+        if (continuousViews.isEmpty()) return
+        val lo = (center - CONTINUOUS_WINDOW).coerceAtLeast(0)
+        val hi = (center + CONTINUOUS_WINDOW).coerceAtMost(continuousViews.size - 1)
+        for (i in continuousViews.indices) {
+            if (i < lo || i > hi) {
+                val image = continuousViews[i]
+                if (image.drawable != null) image.setImageDrawable(null)
+            }
+        }
+        for (i in (lo..hi).sortedBy { Math.abs(it - center) }) {
+            if (continuousViews[i].drawable == null &&
+                i != continuousInFlight && i !in continuousPending
+            ) {
+                continuousPending.add(i)
+            }
+        }
+        requestNextContinuousPage()
+    }
+
+    /**
+     * Pide UNA página cada vez: el controlador invalida la petición anterior
+     * con cada requestPage, así que no se puede tener más de una en vuelo.
+     */
+    private fun requestNextContinuousPage() {
+        if (continuousInFlight >= 0) return
+        while (continuousPending.isNotEmpty()) {
+            val index = continuousPending.removeFirst()
+            if (!controller.isOpen || index < 0 || index >= controller.pageCount) continue
+            if (continuousViews.getOrNull(index)?.drawable != null) continue
+            continuousInFlight = index
+            controller.requestPage(index, computeTargetWidthPx()) { bitmap ->
+                continuousInFlight = -1
+                if (state == State.READING && isContinuousMode()) {
+                    if (bitmap != null) applyContinuousBitmap(index, bitmap)
+                    requestNextContinuousPage()
+                }
+            }
+            return
+        }
+    }
+
+    private fun applyContinuousBitmap(index: Int, bitmap: Bitmap) {
+        val image = continuousViews.getOrNull(index) ?: return
+        if (bitmap.isRecycled) return
+        image.setImageBitmap(bitmap)
+        val aspect = bitmap.height.toFloat() / bitmap.width.toFloat()
+        continuousAspects[index] = aspect
+        val params = image.layoutParams
+        val oldHeight = params.height
+        val newHeight = (continuousPages.width * aspect).toInt().coerceAtLeast(1)
+        params.height = newHeight
+        image.layoutParams = params
+        // Si la página cargada queda por encima de la visible, su cambio de
+        // alto desplazaría el contenido: compensar el scroll para no saltar.
+        if (index < currentPage && newHeight != oldHeight) {
+            continuousScroll.scrollTo(0, continuousScroll.scrollY + (newHeight - oldHeight))
+        }
+    }
+
+    /** Alterna entre una página y continuo desde el menú del lector. */
+    private fun toggleReadingViewMode() {
+        if (state != State.READING) return
+        prefs.readingViewMode = if (isContinuousMode()) {
+            Prefs.READING_MODE_PAGE
+        } else {
+            Prefs.READING_MODE_CONTINUOUS
+        }
+        applyReadingViewMode()
+        if (isContinuousMode()) {
+            buildContinuousPages()
+        } else {
+            pageView.post {
+                if (state == State.READING) {
+                    requestCurrentPage(resetZoom = true, applyZoomAfter = null)
+                }
+            }
+        }
+    }
+
+    private fun shareDocument(uriString: String, name: String) {
+        val uri = try {
+            Uri.parse(uriString)
+        } catch (e: Exception) {
+            return
+        }
+        val mime = when {
+            isComicName(name) -> "application/vnd.comicbook+zip"
+            isEpubName(name) -> "application/epub+zip"
+            else -> "application/pdf"
+        }
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newUri(contentResolver, name, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            startActivity(Intent.createChooser(send, getString(R.string.share_chooser_title)))
+        } catch (e: ActivityNotFoundException) {
+            Toast.makeText(this, R.string.error_no_picker, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** Doble confirmación antes de borrar un archivo del almacenamiento. */
+    private fun confirmDeleteDocument(item: LibraryItem) {
+        val uri = item.uri ?: return
+        AlertDialog.Builder(this)
+            .setTitle(R.string.delete_confirm_title)
+            .setMessage(getString(R.string.delete_confirm_message, item.title))
+            .setPositiveButton(R.string.delete_confirm) { _, _ ->
+                deleteStoredDocument(uri)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /**
+     * Borra el documento con DocumentsContract (requiere permiso de
+     * escritura del proveedor; si no lo hay se avisa sin tocar nada más) y
+     * limpia sus entradas de recientes/favoritos. Si era el documento
+     * abierto, se cierra antes.
+     */
+    private fun deleteStoredDocument(uriString: String) {
+        if (state == State.READING && prefs.lastUri == uriString) {
+            closeDocument()
+        }
+        val deleted = try {
+            DocumentsContract.deleteDocument(contentResolver, Uri.parse(uriString))
+        } catch (e: Exception) {
+            false
+        }
+        if (!deleted) {
+            Toast.makeText(this, R.string.delete_error, Toast.LENGTH_SHORT).show()
+            return
+        }
+        prefs.removeRecentPdf(uriString)
+        prefs.removeFavoritePdf(uriString)
+        if (prefs.lastUri == uriString) {
+            prefs.clearLastDocument()
+        }
+        Toast.makeText(this, R.string.delete_done, Toast.LENGTH_SHORT).show()
+        refreshLibrary()
+    }
+
+    /** Mensaje de error de apertura según la fuente activa. */
+    private fun openErrorMessage(): String = getString(
+        if (controller === comicController) R.string.error_open_comic else R.string.error_open
+    )
+
+    /** True si el nombre visible corresponde a un cómic CBZ (ZIP de imágenes). */
+    private fun isComicName(name: String): Boolean =
+        name.trim().lowercase(java.util.Locale.ROOT).endsWith(".cbz")
+
+    /** True si el nombre visible corresponde a un EPUB. */
+    private fun isEpubName(name: String): Boolean =
+        name.trim().lowercase(java.util.Locale.ROOT).endsWith(".epub")
+
+    /**
+     * Marca o desmarca un PDF como favorito (persistido en Prefs, sin
+     * duplicados). En la biblioteca se reconstruyen las filas (secciones y
+     * estrellas); en lectura el menú se recalcula al abrirse de nuevo.
+     */
+    private fun toggleFavorite(uri: String, name: String) {
+        val nowFavorite = prefs.toggleFavoritePdf(uri, name)
+        Toast.makeText(
+            this,
+            if (nowFavorite) R.string.favorite_added else R.string.favorite_removed,
+            Toast.LENGTH_SHORT
+        ).show()
+        if (state != State.READING) {
+            rebuildLibraryItems()
+        }
+    }
+
+    private fun showRemoveFolderDialog(item: LibraryItem) {
+        val folderUri = item.folderUri ?: return
+        val folderName = libraryFolderNames[folderUri]?.ifBlank { null }
+            ?: item.subtitle.ifBlank { getString(R.string.library_folder_fallback) }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.library_remove_folder_title)
+            .setMessage(getString(R.string.library_remove_folder_message, folderName))
+            .setPositiveButton(R.string.library_remove_confirm) { _, _ ->
+                // Recientes que venían de esta carpeta dejan de tener sentido:
+                // se retiran también (el archivo en disco no se toca).
+                for (pdf in libraryScannedPdfs) {
+                    if (pdf.folderUri == folderUri) {
+                        prefs.removeRecentPdf(pdf.uri)
+                    }
+                }
+                prefs.removeLibraryFolder(folderUri)
+                try {
+                    contentResolver.releasePersistableUriPermission(
+                        Uri.parse(folderUri),
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                } catch (e: Exception) {
+                    // Sin permiso que liberar o ya revocado: no pasa nada.
+                }
+                refreshLibrary()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun showRemoveRecentDialog(item: LibraryItem) {
+        val uri = item.uri ?: return
+        AlertDialog.Builder(this)
+            .setTitle(R.string.library_remove_recent_title)
+            .setMessage(getString(R.string.library_remove_recent_message, item.title))
+            .setPositiveButton(R.string.library_remove_confirm) { _, _ ->
+                prefs.removeRecentPdf(uri)
+                // Sin reescanear: si el PDF está en una carpeta, reaparece ahí.
+                rebuildLibraryItems()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /**
+     * Adaptador de la biblioteca (sin RecyclerView): tres tipos de vista
+     * (0 cabecera, 1 PDF en lista y 2 fila Grid de tarjetas). Las cabeceras
+     * no son pulsables; el resto sí.
+     */
+    private inner class LibraryAdapter : BaseAdapter() {
+
+        override fun getCount(): Int = libraryRows.size
+
+        override fun getItem(position: Int): Any = libraryRows[position]
+
+        override fun getItemId(position: Int): Long = position.toLong()
+
+        override fun getViewTypeCount(): Int = 3
+
+        override fun getItemViewType(position: Int): Int = when (libraryRows[position]) {
+            is LibraryRow.Header -> 0
+            is LibraryRow.Pdf -> 1
+            is LibraryRow.Grid -> 2
+        }
+
+        override fun isEnabled(position: Int): Boolean =
+            libraryRows[position] !is LibraryRow.Header
+
+        override fun areAllItemsEnabled(): Boolean = false
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val inflater = LayoutInflater.from(parent.context)
+            val row = libraryRows[position]
+            return when (row) {
+                is LibraryRow.Header -> {
+                    val headerView = if (convertView != null && convertView.tag == HEADER_TAG) {
+                        convertView
+                    } else {
+                        inflater.inflate(R.layout.item_library_header, parent, false).apply {
+                            tag = HEADER_TAG
+                        }
+                    }
+                    (headerView as TextView).text = row.title
+                    headerView
+                }
+                is LibraryRow.Pdf -> {
+                    val item = row.item
+                    val rowView = if (convertView != null && convertView.tag == PDF_TAG) {
+                        convertView
+                    } else {
+                        inflater.inflate(R.layout.item_library_pdf, parent, false).apply {
+                            tag = PDF_TAG
+                        }
+                    }
+                    rowView.findViewById<TextView>(R.id.libraryItemTitle).text = item.title
+                    rowView.findViewById<TextView>(R.id.libraryItemSubtitle).text = item.subtitle
+                    val favoriteView =
+                        rowView.findViewById<ImageButton>(R.id.libraryItemFavoriteButton)
+                    favoriteView.setImageResource(
+                        if (item.isFavorite) {
+                            R.drawable.ic_star_filled
+                        } else {
+                            R.drawable.ic_star_outline
+                        }
+                    )
+                    favoriteView.imageTintList = ColorStateList.valueOf(
+                        this@MainActivity.resources.getColor(
+                            if (item.isFavorite) R.color.accent else R.color.text_secondary
+                        )
+                    )
+                    favoriteView.contentDescription = getString(
+                        if (item.isFavorite) R.string.favorite_remove else R.string.favorite_add
+                    )
+                    // El botón no es focusable en el XML y tiene su propio
+                    // listener: pulsar la estrella no abre el PDF.
+                    favoriteView.setOnClickListener {
+                        item.uri?.let { uri -> toggleFavorite(uri, item.title) }
+                    }
+                    rowView
+                }
+                is LibraryRow.Grid -> {
+                    val gridRow = if (convertView != null && convertView.tag == GRID_TAG) {
+                        convertView as LinearLayout
+                    } else {
+                        inflater.inflate(R.layout.item_library_grid_row, parent, false)
+                            .apply { tag = GRID_TAG } as LinearLayout
+                    }
+                    // Ajustar el número de tarjetas al de celdas de la fila:
+                    // inflar las que falten (con parent la fila, sin adjuntar
+                    // aún) y quitar las que sobren de una fila anterior.
+                    while (gridRow.childCount > row.cells.size) {
+                        gridRow.removeViewAt(gridRow.childCount - 1)
+                    }
+                    while (gridRow.childCount < row.cells.size) {
+                        val card = inflater.inflate(
+                            R.layout.item_library_card,
+                            gridRow,
+                            false
+                        )
+                        gridRow.addView(card)
+                    }
+                    row.cells.forEachIndexed { index, cell ->
+                        val card = gridRow.getChildAt(index)
+                        val holder = (card.tag as? CardHolder) ?: CardHolder(
+                            card.findViewById(R.id.libraryCardThumb),
+                            card.findViewById(R.id.libraryCardPlaceholder),
+                            card.findViewById(R.id.libraryCardFavoriteButton),
+                            card.findViewById(R.id.libraryCardTitle),
+                            card.findViewById(R.id.libraryCardSubtitle)
+                        ).also { card.tag = it }
+                        bindLibraryCard(card, holder, cell)
+                    }
+                    gridRow
+                }
+            }
+        }
+
+        /**
+         * Enlaza una celda de la cuadrícula: celda null = hueco invisible
+         * sin listeners; con item = tarjeta visible con miniatura (caché o
+         * placeholder hasta que llegue), estrella y pulsaciones.
+         */
+        private fun bindLibraryCard(card: View, holder: CardHolder, item: LibraryItem?) {
+            if (item == null) {
+                card.visibility = View.INVISIBLE
+                card.setOnClickListener(null)
+                card.setOnLongClickListener(null)
+                holder.favoriteButton.setOnClickListener(null)
+                holder.thumb.setTag(R.id.libraryCardThumb, null)
+                holder.thumb.setImageDrawable(null)
+                return
+            }
+            card.visibility = View.VISIBLE
+            holder.title.text = item.title
+            holder.subtitle.text = item.subtitle
+            holder.favoriteButton.setImageResource(
+                if (item.isFavorite) {
+                    R.drawable.ic_star_filled
+                } else {
+                    R.drawable.ic_star_outline
+                }
+            )
+            holder.favoriteButton.imageTintList = ColorStateList.valueOf(
+                this@MainActivity.resources.getColor(
+                    if (item.isFavorite) R.color.accent else R.color.text_secondary
+                )
+            )
+            holder.favoriteButton.contentDescription = getString(
+                if (item.isFavorite) R.string.favorite_remove else R.string.favorite_add
+            )
+            card.setOnClickListener { openLibraryItem(item) }
+            card.setOnLongClickListener { onLibraryPdfLongClick(item) }
+            holder.favoriteButton.setOnClickListener {
+                item.uri?.let { uri -> toggleFavorite(uri, item.title) }
+            }
+            val uriString = item.uri
+            holder.thumb.setTag(R.id.libraryCardThumb, uriString)
+            val cached = uriString?.let { thumbCache.get(it) }
+            if (uriString != null && cached != null && !cached.isRecycled) {
+                holder.thumb.setImageBitmap(cached)
+                holder.placeholder.visibility = View.GONE
+            } else {
+                holder.thumb.setImageDrawable(null)
+                holder.placeholder.visibility = View.VISIBLE
+                if (uriString != null) {
+                    boundThumbViews.add(WeakReference(holder.thumb))
+                    requestThumbnail(uriString)
+                }
+            }
+        }
+
+    }
+
+    // ------------------------------------------------------------------
+    // Estados de la UI
+    // ------------------------------------------------------------------
+
+    private fun setState(newState: State) {
+        state = newState
+        emptyLayout.visibility = if (newState == State.EMPTY) View.VISIBLE else View.GONE
+        loadingText.visibility = if (newState == State.LOADING) View.VISIBLE else View.GONE
+        errorLayout.visibility = if (newState == State.ERROR) View.VISIBLE else View.GONE
+        if (::libraryAddButton.isInitialized) {
+            libraryAddButton.visibility = if (newState == State.EMPTY) View.VISIBLE else View.GONE
+        }
+        // La barra solo se ve en READING (y si no está oculta por toque); esto
+        // también pone el inset de PdfPageView a 0 fuera de READING.
+        applyControlsVisibility()
+        applyReadingViewMode()
+        // El modo inmersivo solo vale en READING: al cambiar de estado se
+        // reaplica (restaura las barras al volver a la biblioteca).
+        applyFullscreenUi()
+    }
+
+    // ------------------------------------------------------------------
+    // Barra inferior ocultable y modo de ajuste
+    // ------------------------------------------------------------------
+
+    /**
+     * Muestra la barra solo si estamos en READING y [controlsVisible], y pasa
+     * a [PdfPageView] la altura de la barra como inset inferior (0 si no se
+     * ve), para que la página se ajuste por encima de ella. Si la barra aún
+     * no está medida se usa una altura estimada y el OnLayoutChangeListener
+     * de la barra corrige el valor exacto en cuanto se mide.
+     */
+    private fun applyControlsVisibility() {
+        val showBar = state == State.READING && controlsVisible
+        bottomBar.visibility = if (showBar) View.VISIBLE else View.GONE
+
+        val insetPx = if (showBar) {
+            if (bottomBar.height > 0) bottomBar.height else bottomBarFallbackHeightPx()
+        } else {
+            0
+        }
+        pageView.setBottomInset(insetPx)
+        // En continuo la barra se superpone: dejar hueco al final de la tira.
+        if (::continuousPages.isInitialized) {
+            continuousPages.setPadding(0, 0, 0, insetPx)
+        }
+    }
+
+    // Altura estimada de la barra si aún no está medida: botones de 48dp más
+    // el padding vertical del layout (8dp arriba + 8dp abajo) = 64dp.
+    private fun bottomBarFallbackHeightPx(): Int {
+        val density = resources.displayMetrics.density
+        return (BOTTOM_BAR_FALLBACK_HEIGHT_DP * density + 0.5f).toInt().coerceAtLeast(1)
+    }
+
+    /** Toque simple sobre la página: alterna la barra (solo en READING). */
+    private fun toggleControlsVisibility() {
+        if (state != State.READING) return
+        controlsVisible = !controlsVisible
+        applyControlsVisibility()
+        // Primera ocultación de la sesión: avisar de cómo recuperar la barra.
+        if (!controlsVisible && !controlsHintShown) {
+            controlsHintShown = true
+            Toast.makeText(this, R.string.controls_hint, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /**
+     * Alterna el modo pantalla completa del lector: oculta las barras del
+     * sistema (inmersivo sticky) mientras se lee. La preferencia se
+     * recuerda para próximos PDFs, pero al volver a la biblioteca las
+     * barras siempre se restauran.
+     */
+    private fun toggleFullscreenReading() {
+        prefs.fullscreenReading = !prefs.fullscreenReading
+        applyFullscreenUi()
+        updateFullscreenButton()
+    }
+
+    private fun updateFullscreenButton() {
+        if (!::fullscreenButton.isInitialized) return
+        val fullscreen = prefs.fullscreenReading
+        fullscreenButton.setImageResource(
+            if (fullscreen) R.drawable.ic_fullscreen_exit else R.drawable.ic_fullscreen
+        )
+        fullscreenButton.contentDescription = getString(
+            if (fullscreen) R.string.fullscreen_exit else R.string.fullscreen_enter
+        )
+    }
+
+    /**
+     * Alterna la orientación forzada de la actividad en lectura (al girar el
+     * dispositivo ya lo hace solo). Al cerrar el documento se restablece
+     * SCREEN_ORIENTATION_UNSPECIFIED y la biblioteca vuelve a rotar libre.
+     */
+    private fun toggleReadingOrientation() {
+        if (state != State.READING) return
+        val landscape =
+            resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        requestedOrientation = if (landscape) {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        }
+        Toast.makeText(
+            this,
+            if (landscape) R.string.orientation_portrait else R.string.orientation_landscape,
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    /**
+     * Aplica el eje de deslizamiento guardado para este PDF (el suyo
+     * propio o, si no tiene, el global heredado) antes de pedir la página.
+     */
+    private fun applySwipeOrientationForDocument(uriString: String) {
+        val vertical = prefs.swipeOrientationFor(uriString) == Prefs.SWIPE_VERTICAL
+        pageView.setSwipeHorizontal(!vertical)
+    }
+
+    /** Cambia y persiste el eje de deslizamiento solo para el PDF actual. */
+    private fun toggleSwipeDirectionForCurrentDocument() {
+        if (state != State.READING) return
+        val uri = prefs.lastUri ?: return
+        val nowVertical = prefs.swipeOrientationFor(uri) != Prefs.SWIPE_VERTICAL
+        prefs.setSwipeOrientationFor(
+            uri,
+            if (nowVertical) Prefs.SWIPE_VERTICAL else Prefs.SWIPE_HORIZONTAL
+        )
+        pageView.setSwipeHorizontal(!nowVertical)
+        Toast.makeText(
+            this,
+            if (nowVertical) {
+                R.string.swipe_direction_vertical_applied
+            } else {
+                R.string.swipe_direction_horizontal_applied
+            },
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    /**
+     * Aplica el modo inmersivo solo en READING con la preferencia activa.
+     * En biblioteca/carga/error las barras del sistema quedan visibles.
+     * API 19+ (minSdk 23): flags de systemUiVisibility.
+     */
+    private fun applyFullscreenUi() {
+        val wantFullscreen = state == State.READING && prefs.fullscreenReading
+        isFullscreenApplied = wantFullscreen
+        val decor = window.decorView
+        if (wantFullscreen) {
+            decor.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                )
+        } else {
+            decor.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+        }
+        // Sin inmersivo, la ventana puede extenderse bajo la barra de
+        // navegación del sistema: subir la barra del lector ese alto para
+        // que sus botones sigan siendo pulsables.
+        if (::bottomBar.isInitialized) {
+            val params = bottomBar.layoutParams as? FrameLayout.LayoutParams
+            if (params != null) {
+                val navInset = if (wantFullscreen) 0 else navigationBarHeightPx()
+                if (params.bottomMargin != navInset) {
+                    params.bottomMargin = navInset
+                    bottomBar.layoutParams = params
+                }
+            }
+        }
+    }
+
+    /** Alto de la barra de navegación del sistema (0 si no se puede saber). */
+    private fun navigationBarHeightPx(): Int {
+        val id = resources.getIdentifier("navigation_bar_height", "dimen", "android")
+        return if (id > 0) resources.getDimensionPixelSize(id) else 0
+    }
+
+    // Modo de ajuste guardado en Prefs, convertido al enum de la vista.
+    private fun fitModeFromPrefs(): PdfPageView.FitMode = when (prefs.lastFitMode) {
+        PdfPageView.FitMode.PAGE.name -> PdfPageView.FitMode.PAGE
+        PdfPageView.FitMode.HEIGHT.name -> PdfPageView.FitMode.HEIGHT
+        else -> PdfPageView.FitMode.WIDTH
+    }
+
+    // Etiqueta corta del modo actual en el botón; la descripción accesible
+    // lleva el nombre completo del modo.
+    private fun updateFitModeButton() {
+        val labels = when (pageView.getFitMode()) {
+            PdfPageView.FitMode.WIDTH -> R.string.fit_mode_width_short to R.string.fit_mode_width
+            PdfPageView.FitMode.PAGE -> R.string.fit_mode_page_short to R.string.fit_mode_page
+            PdfPageView.FitMode.HEIGHT -> R.string.fit_mode_height_short to R.string.fit_mode_height
+        }
+        fitModeButton.text = getString(labels.first)
+        fitModeButton.contentDescription =
+            getString(R.string.fit_mode_description, getString(labels.second))
+    }
+
+    // Aplica un modo elegido: la vista baja el zoom a 1, se persiste el modo
+    // y también el zoom resultante (setFitMode no avisa como un gesto de zoom).
+    private fun applyFitMode(mode: PdfPageView.FitMode) {
+        pageView.setFitMode(mode)
+        prefs.lastFitMode = mode.name
+        prefs.lastZoom = pageView.getZoom()
+        updateFitModeButton()
+    }
+
+    /** PopupMenu (framework) con las tres opciones; marca la activa. */
+    private fun showFitModeMenu(anchor: View) {
+        val popup = PopupMenu(this, anchor)
+        val menu = popup.menu
+        val currentMode = pageView.getFitMode()
+
+        menu.add(0, MENU_ITEM_FIT_WIDTH, 0, getString(R.string.fit_mode_width)).apply {
+            isCheckable = true
+            isChecked = currentMode == PdfPageView.FitMode.WIDTH
+        }
+        menu.add(0, MENU_ITEM_FIT_PAGE, 0, getString(R.string.fit_mode_page)).apply {
+            isCheckable = true
+            isChecked = currentMode == PdfPageView.FitMode.PAGE
+        }
+        menu.add(0, MENU_ITEM_FIT_HEIGHT, 0, getString(R.string.fit_mode_height)).apply {
+            isCheckable = true
+            isChecked = currentMode == PdfPageView.FitMode.HEIGHT
+        }
+
+        popup.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                MENU_ITEM_FIT_WIDTH -> {
+                    applyFitMode(PdfPageView.FitMode.WIDTH)
+                    true
+                }
+                MENU_ITEM_FIT_PAGE -> {
+                    applyFitMode(PdfPageView.FitMode.PAGE)
+                    true
+                }
+                MENU_ITEM_FIT_HEIGHT -> {
+                    applyFitMode(PdfPageView.FitMode.HEIGHT)
+                    true
+                }
+                else -> false
+            }
+        }
+        popup.show()
+    }
+
+    // ------------------------------------------------------------------
+    // Tamaño de render y rotación
+    // ------------------------------------------------------------------
+
+    /**
+     * Ancho objetivo del bitmap: el de la vista (tras el layout) o, si aún es 0,
+     * el de la pantalla; siempre acotado para no crear bitmaps enormes.
+     */
+    private fun computeTargetWidthPx(): Int {
+        val viewWidth = pageView.width
+        val base = if (viewWidth > 0) {
+            viewWidth
+        } else {
+            resources.displayMetrics.widthPixels
+        }
+        return base.coerceIn(1, MAX_RENDER_WIDTH_PX)
+    }
+
+    /**
+     * La vista cambió de tamaño (rotación): si el ancho de render cambia,
+     * re-renderizar la página actual conservando página y zoom relativo.
+     * El modo de ajuste y el inset de la barra los conserva PdfPageView (su
+     * onSizeChanged recoloca con la nueva escala base, y el re-render entra
+     * con setBitmap(resetZoom=false) reaplicando este zoom).
+     * La configuración ya llega aplicada porque la actividad no se recrea.
+     */
+    private fun onPageViewResized() {
+        if (state != State.READING || !controller.isOpen) return
+        // En continuo la tira se reconstruye en onConfigurationChanged.
+        if (isContinuousMode()) return
+
+        val newTargetWidth = computeTargetWidthPx()
+        if (lastTargetWidthPx == 0) {
+            // Primera medida útil tras abrir: pedir la página a este ancho.
+            lastTargetWidthPx = newTargetWidth
+            if (!pageView.hasBitmap()) {
+                requestCurrentPage(resetZoom = true, applyZoomAfter = null)
+            }
+            return
+        }
+        if (newTargetWidth == lastTargetWidthPx) return
+
+        val zoomToKeep = pageView.getZoom()
+        requestCurrentPage(resetZoom = false, applyZoomAfter = zoomToKeep)
+    }
+
+    // ------------------------------------------------------------------
+    // Ciclo de vida y teclas
+    // ------------------------------------------------------------------
+
+    private fun saveReadingPosition() {
+        if (state == State.READING && controller.isOpen) {
+            prefs.lastPage = currentPage
+            prefs.lastZoom = pageView.getZoom()
+            prefs.lastFitMode = pageView.getFitMode().name
+        }
+    }
+
+    override fun onPause() {
+        saveReadingPosition()
+        super.onPause()
+    }
+
+    // La actividad no se recrea al rotar (configChanges): reaplicar el modo
+    // inmersivo con la nueva configuración y refrescar el botón.
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyFullscreenUi()
+        updateFullscreenButton()
+        // En continuo la tira se rehace con el nuevo ancho útil.
+        if (state == State.READING && isContinuousMode()) {
+            buildContinuousPages()
+        }
+        // En la biblioteca el número de columnas de las tarjetas depende del
+        // ancho: reconstruir las filas (y el adaptador) con la nueva medida.
+        if (state == State.EMPTY) {
+            rebuildLibraryItems()
+        }
+    }
+
+    // El inmersivo sticky a veces necesita reaplicarse al recuperar el foco.
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && state == State.READING && prefs.fullscreenReading) {
+            applyFullscreenUi()
+        }
+    }
+
+    override fun onDestroy() {
+        saveReadingPosition()
+        // Desvincular el bitmap visible antes de reciclar en el controlador.
+        pageView.setBitmap(null, true)
+        pdfController.destroy()
+        comicController.destroy()
+        EpubDocument.close(epubBook)
+        epubBook = null
+        if (::epubWebView.isInitialized) {
+            (epubWebView.parent as? ViewGroup)?.removeView(epubWebView)
+            epubWebView.destroy()
+        }
+        // Miniaturas de la biblioteca: nadie las está dibujando ya.
+        val thumbSnapshot = thumbCache.snapshot()
+        for (bitmap in thumbSnapshot.values) {
+            if (!bitmap.isRecycled) {
+                try {
+                    bitmap.recycle()
+                } catch (e: Exception) {
+                    // Ya reciclado: el GC termina de liberar.
+                }
+            }
+        }
+        thumbCache.evictAll()
+        boundThumbViews.clear()
+        thumbInFlight.clear()
+        // Detener el escaneo de la biblioteca y descartar resultados tardíos.
+        scanGeneration.incrementAndGet()
+        if (::libraryExecutor.isInitialized) {
+            libraryExecutor.shutdownNow()
+        }
+        super.onDestroy()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (state == State.READING) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                    goToPage(currentPage + 1)
+                    return true
+                }
+                KeyEvent.KEYCODE_VOLUME_UP -> {
+                    goToPage(currentPage - 1)
+                    return true
+                }
+            }
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    @Deprecated("El framework sigue admitiendo onBackPressed en Activity")
+    override fun onBackPressed() {
+        if (state == State.READING || state == State.ERROR) {
+            // En lectura (o tras un fallo de apertura), atrás vuelve a la
+            // biblioteca en vez de salir de la app.
+            closeDocument()
+        } else {
+            super.onBackPressed()
+        }
+    }
+
+    companion object {
+        private const val REQUEST_OPEN_PDF = 1001
+        private const val REQUEST_OPEN_FOLDER = 1002
+
+        // Tope de ancho de render: limita la RAM aunque la pantalla sea grande.
+        private const val MAX_RENDER_WIDTH_PX = 1600
+
+        // Ids internos de las opciones del PopupMenu de modo de ajuste.
+        private const val MENU_ITEM_FIT_WIDTH = 2001
+        private const val MENU_ITEM_FIT_PAGE = 2002
+        private const val MENU_ITEM_FIT_HEIGHT = 2003
+
+        // Altura estimada de la barra si aún no se ha medido (ver layout).
+        private const val BOTTOM_BAR_FALLBACK_HEIGHT_DP = 64f
+
+        // Etiquetas del adaptador de biblioteca para no reutilizar una vista
+        // del tipo equivocado.
+        private const val HEADER_TAG = "library_header"
+        private const val PDF_TAG = "library_pdf"
+        private const val GRID_TAG = "library_grid"
+
+        // Ancho de render de las miniaturas de portada (px).
+        private const val THUMBNAIL_TARGET_WIDTH_PX = 240
+
+        // Modo continuo: páginas cargadas a cada lado y aspecto provisional
+        // (alto/ancho) de una página A4 mientras no se conoce el real.
+        private const val CONTINUOUS_WINDOW = 2
+        private const val DEFAULT_PAGE_ASPECT = 1.4f
+    }
+}

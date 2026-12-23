@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Documento con esquina doblada y líneas de texto, en trazo.
+     Vector 24dp sin tint propio: se tinta desde el layout/vista.
+     El trazo (no el relleno) hace que siga siendo nítido a 24-32dp. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Contorno de la hoja con el pliegue -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M7,2.8h6.8L20,9v12.2H7z"
+        android:strokeWidth="1.9"
+        android:strokeColor="@android:color/white"
+        android:strokeLineJoin="round" />
+    <!-- Pliegue de la esquina -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M13.8,2.8V9H20"
+        android:strokeWidth="1.9"
+        android:strokeColor="@android:color/white"
+        android:strokeLineJoin="round" />
+    <!-- Líneas de texto -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M9.6,12.4h5.8M9.6,15.6h5.8M9.6,18.8h3.8"
+        android:strokeWidth="1.7"
+        android:strokeColor="@android:color/white"
+        android:strokeLineCap="round" />
+</vector>

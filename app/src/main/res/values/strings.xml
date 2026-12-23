@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PDFast</string>
+    <string name="open_pdf">Abrir PDF</string>
+    <string name="empty_subtitle">Elige un PDF para empezar a leer</string>
+    <string name="previous_page">Anterior</string>
+    <string name="next_page">Siguiente</string>
+    <string name="page_of">Página %1$d de %2$d</string>
+    <string name="page_placeholder">Página – de –</string>
+    <string name="loading">Cargando…</string>
+    <string name="open_another_pdf">Abrir otro PDF</string>
+    <string name="close_document">Cerrar documento</string>
+    <string name="error_password">PDF protegido con contraseña: no soportado</string>
+    <string name="error_open">No se pudo abrir el PDF</string>
+    <string name="error_render_page">No se pudo mostrar la página</string>
+    <string name="error_no_picker">No se encontró una aplicación para elegir archivos</string>
+    <string name="fit_mode_width">Ajustar al ancho</string>
+    <string name="fit_mode_page">Ajustar a la página</string>
+    <string name="fit_mode_height">Ajustar a la altura</string>
+    <string name="fit_mode_width_short">Ancho ▾</string>
+    <string name="fit_mode_page_short">Página ▾</string>
+    <string name="fit_mode_height_short">Alto ▾</string>
+    <string name="fit_mode_description">Modo de ajuste: %1$s</string>
+    <string name="fit_mode_button_description">Modo de ajuste</string>
+    <string name="controls_hint">Toca la página para mostrar u ocultar los controles</string>
+    <string name="fullscreen_enter">Pantalla completa</string>
+    <string name="fullscreen_exit">Salir de pantalla completa</string>
+    <!-- Biblioteca (pantalla inicial) -->
+    <string name="library_title">Biblioteca</string>
+    <string name="library_subtitle">Tus PDFs en un solo sitio</string>
+    <string name="library_add_folder">Añadir carpeta</string>
+    <string name="library_open_file">Abrir archivo</string>
+    <string name="library_searching">Buscando PDFs…</string>
+    <string name="library_empty">Aún no hay PDFs. Añade una carpeta donde tengas tus PDFs o abre un archivo.</string>
+    <string name="library_no_access">Sin acceso a las carpetas guardadas. Añade una carpeta de nuevo o abre un archivo.</string>
+    <string name="library_recent_section">Recientes</string>
+    <string name="library_folders_section">Carpetas</string>
+    <string name="library_recent_origin">Abierto recientemente</string>
+    <string name="library_folder_fallback">Carpeta</string>
+    <string name="library_folder_already">Esa carpeta ya está en la biblioteca</string>
+    <string name="library_remove_folder_title">Quitar carpeta</string>
+    <string name="library_remove_folder_message">¿Quitar la carpeta «%1$s» de la biblioteca?</string>
+    <string name="library_remove_recent_title">Quitar de recientes</string>
+    <string name="library_remove_recent_message">¿Quitar «%1$s» de recientes?</string>
+    <string name="library_remove_confirm">Quitar</string>
+    <string name="back_to_library">Volver a la biblioteca</string>
+    <!-- Saltador de páginas -->
+    <string name="go_to_page">Ir a la página</string>
+    <string name="go_to_page_short">Página %1$d de %2$d ▾</string>
+    <string name="go_to_page_placeholder">Página – de – ▾</string>
+    <string name="go_to_page_description">Ir a una página</string>
+    <string name="go_to_page_hint">1–%1$d</string>
+    <string name="go_to_page_confirm">Ir</string>
+    <!-- Ajustes: pasar página deslizando -->
+    <string name="settings_title">Ajustes</string>
+    <string name="settings_swipe_title">Pasar página deslizando</string>
+    <string name="settings_swipe_horizontal">Horizontal (izquierda/derecha)</string>
+    <string name="settings_swipe_vertical">Vertical (arriba/abajo)</string>
+    <string name="settings_swipe_horizontal_applied">Deslizamiento horizontal</string>
+    <string name="settings_swipe_vertical_applied">Deslizamiento vertical</string>
+    <string name="settings_accept">Aceptar</string>
+    <string name="library_empty_title">Aún no hay PDFs</string>
+    <!-- Ajustes: modo de vista de la biblioteca -->
+    <string name="settings_view_mode_list">Lista</string>
+    <string name="settings_view_mode_cards">Tarjetas</string>
+    <!-- Biblioteca: favoritos -->
+    <string name="library_favorites_section">Favoritos</string>
+    <string name="library_favorite_origin">Favorito</string>
+    <string name="favorite_add">Añadir a favoritos</string>
+    <string name="favorite_remove">Quitar de favoritos</string>
+    <string name="favorite_added">Añadido a favoritos</string>
+    <string name="favorite_removed">Quitado de favoritos</string>
+    <!-- Lector: orientación y dirección de deslizamiento -->
+    <string name="orientation_change">Cambiar orientación</string>
+    <string name="orientation_landscape">Horizontal</string>
+    <string name="orientation_portrait">Vertical</string>
+    <string name="swipe_direction_horizontal">Deslizamiento: horizontal</string>
+    <string name="swipe_direction_vertical">Deslizamiento: vertical</string>
+    <string name="swipe_direction_horizontal_applied">Deslizamiento horizontal solo para este PDF</string>
+    <string name="swipe_direction_vertical_applied">Deslizamiento vertical solo para este PDF</string>
+    <!-- Menú del lector y acciones de la biblioteca -->
+    <string name="reader_options">Opciones de lectura</string>
+    <string name="share_file">Compartir</string>
+    <string name="share_chooser_title">Compartir archivo</string>
+    <string name="delete_file">Eliminar del almacenamiento</string>
+    <string name="delete_confirm_title">Eliminar archivo</string>
+    <string name="delete_confirm_message">¿Eliminar «%1$s» del almacenamiento? Esta acción no se puede deshacer.</string>
+    <string name="delete_confirm">Eliminar</string>
+    <string name="delete_done">Archivo eliminado</string>
+    <string name="delete_error">No se pudo eliminar el archivo</string>
+    <string name="library_actions_title">Acciones</string>
+    <string name="library_remove_folder_action">Quitar carpeta de la biblioteca</string>
+    <string name="library_remove_recent_action">Quitar de recientes</string>
+    <string name="error_open_comic">No se pudo abrir el cómic</string>
+    <string name="error_open_epub">No se pudo abrir el EPUB</string>
+    <string name="view_mode_menu">Vista</string>
+    <string name="view_mode_page">Una página</string>
+    <string name="view_mode_continuous">Continuo</string>
+    <string name="chapter_of">Capítulo %1$d de %2$d ▾</string>
+    <string name="epub_toc">Índice</string>
+    <string name="library_add_actions">Añadir a la biblioteca</string>
+</resources>

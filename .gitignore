@@ -1,0 +1,25 @@
+# Salidas de compilación
+build/
+.gradle/
+.kotlin/
+
+# Configuración local de la máquina (rutas del SDK, firmas locales...)
+local.properties
+
+# Documentación local con rutas de la máquina
+INSTRUCCIONES.md
+
+# IDE
+*.iml
+.idea/
+captures/
+
+# Artefactos y firmas: nunca al repositorio
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Sistema
+.DS_Store
+Thumbs.db
