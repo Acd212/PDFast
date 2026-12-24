@@ -14,6 +14,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.util.Locale
 import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -73,6 +74,27 @@ class ComicDocumentController(context: Context) : PageSource {
             newValue: Bitmap?
         ) {
             // No reciclar aquí: la vista podría estar dibujando oldValue.
+        }
+    }
+
+    // Ancho objetivo con el que se renderizó cada bitmap en caché: si se hace
+    // zoom en modo continuo y el guardado se queda corto, hay que re-renderizar
+    // (la clave de la caché es solo el índice de página).
+    private val cacheTargets = ConcurrentHashMap<Int, Int>()
+
+    /**
+     * Bitmap en caché utilizable para [targetWidthPx]: se reutiliza si se
+     * renderizó para un ancho igual o mayor (con margen del 25 %); si se pidió
+     * más resolución (zoom hacia dentro) se devuelve null para re-renderizar.
+     */
+    private fun cachedPageFor(index: Int, targetWidthPx: Int): Bitmap? {
+        val cached = cache.get(index) ?: return null
+        if (cached.isRecycled) return null
+        val renderedFor = cacheTargets[index] ?: 0
+        return if (renderedFor >= (targetWidthPx * 0.75f).toInt().coerceAtLeast(1)) {
+            cached
+        } else {
+            null
         }
     }
 
@@ -158,8 +180,8 @@ class ComicDocumentController(context: Context) : PageSource {
         val gen = generation.incrementAndGet()
         val width = targetWidthPx.coerceIn(MIN_TARGET_WIDTH_PX, MAX_TARGET_WIDTH_PX)
 
-        val cached = cache.get(index)
-        if (cached != null && !cached.isRecycled) {
+        val cached = cachedPageFor(index, width)
+        if (cached != null) {
             mainHandler.post {
                 if (isCurrent(gen)) callback(cached)
             }
@@ -169,8 +191,8 @@ class ComicDocumentController(context: Context) : PageSource {
         try {
             executor.execute {
                 if (!isCurrent(gen) || !isOpen) return@execute
-                val cachedOnWorker = cache.get(index)
-                if (cachedOnWorker != null && !cachedOnWorker.isRecycled) {
+                val cachedOnWorker = cachedPageFor(index, width)
+                if (cachedOnWorker != null) {
                     mainHandler.post {
                         if (isCurrent(gen)) callback(cachedOnWorker)
                     }
@@ -189,6 +211,7 @@ class ComicDocumentController(context: Context) : PageSource {
                     return@execute
                 }
                 cache.put(index, bitmap)
+                cacheTargets[index] = width
                 mainHandler.post {
                     if (isCurrent(gen)) callback(bitmap)
                 }
@@ -210,21 +233,22 @@ class ComicDocumentController(context: Context) : PageSource {
 
     private fun prefetchPage(index: Int, width: Int, docGen: Int) {
         if (index < 0 || index >= pageCount) return
-        val cached = cache.get(index)
-        if (cached != null && !cached.isRecycled) return
+        val cached = cachedPageFor(index, width)
+        if (cached != null) return
         if (executor.isShutdown) return
         try {
             executor.execute {
                 if (docGen != docGeneration.get() || !isOpen) return@execute
                 if (index < 0 || index >= pageCount) return@execute
-                val cachedOnWorker = cache.get(index)
-                if (cachedOnWorker != null && !cachedOnWorker.isRecycled) return@execute
+                val cachedOnWorker = cachedPageFor(index, width)
+                if (cachedOnWorker != null) return@execute
                 val bitmap = renderImageOnWorker(index, width) ?: return@execute
                 if (docGen != docGeneration.get() || !isOpen) {
                     runCatching { bitmap.recycle() }
                     return@execute
                 }
                 cache.put(index, bitmap)
+                cacheTargets[index] = width
                 if (docGen != docGeneration.get() || !isOpen) {
                     val removed = cache.remove(index)
                     if (removed === bitmap && !bitmap.isRecycled) {
@@ -425,6 +449,7 @@ class ComicDocumentController(context: Context) : PageSource {
         // recalcula sizeOf y un bitmap reciclado puede dar otro tamaño.
         val snapshot = cache.snapshot()
         cache.evictAll()
+        cacheTargets.clear()
         for (bitmap in snapshot.values) {
             if (!bitmap.isRecycled) {
                 runCatching { bitmap.recycle() }

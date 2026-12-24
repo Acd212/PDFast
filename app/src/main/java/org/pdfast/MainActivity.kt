@@ -28,6 +28,7 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.window.OnBackInvokedDispatcher
 import android.view.inputmethod.EditorInfo
@@ -154,7 +155,7 @@ class MainActivity : Activity() {
     private var continuousAspects = FloatArray(0)
     private val continuousPending = ArrayDeque<Int>()
     private var continuousInFlight = -1
-    // Zoom con pinch en la tira continua (1x-4x): ensancha las páginas y el
+    // Zoom con pinch en la tira continua (0.2x-4x): ensancha las páginas y el
     // ScrollView, y el HorizontalScrollView permite moverse en horizontal.
     private lateinit var continuousScaleDetector: ScaleGestureDetector
     private var continuousZoom = 1f
@@ -163,16 +164,30 @@ class MainActivity : Activity() {
     // un pinch: se mantienen visibles (con el bitmap viejo escalado) hasta
     // que llega el render nuevo, sin vaciar la tira (eso parpadeaba).
     private val continuousStale = HashSet<Int>()
-    // Coalescencia del zoom: los eventos de pinch llegan varios por frame;
-    // aplicar layoutParams a todas las páginas en cada uno temblaba.
-    private var continuousZoomApplyPosted = false
-    // Ancla para conservar la posición de lectura durante el pinch.
-    private var continuousZoomStartScrollY = 0
-    private var continuousZoomStartWidth = 0
-    private var continuousZoomFocusY = 0f
-    // Scroll a aplicar cuando la tira ya se ha medido con los altos del zoom
-    // (aplicarlo antes lo recortaría contra el alto viejo).
+    // Pinch en vivo: durante el gesto solo se aplica scaleX/scaleY y
+    // translation sobre continuousPages (sin tocar layoutParams ni pedir
+    // re-layout cada frame). Al soltar se consolida una sola vez el ancho,
+    // los altos y el scroll, anclado al punto de los dedos.
+    private var continuousLayoutLocked = false
+    private var continuousZoomConsolidating = false
+    private var continuousPinchBaseZoom = 1f
+    private var continuousPinchBaseWidth = 0
+    private var continuousPinchStartX = 0f
+    private var continuousPinchStartY = 0f
+    private var continuousPinchCurrentX = 0f
+    private var continuousPinchCurrentY = 0f
+    private var continuousPinchPivotX = 0f
+    private var continuousPinchPivotY = 0f
+    private var continuousPinchPagesLeft = 0f
+    private var continuousPinchScrollTop = 0f
+    private var continuousPinchAnchorY = 0f
+    // Scroll pendiente a aplicar cuando la tira ya está medida con los altos
+    // nuevos (vertical y horizontal); -1 = nada pendiente.
     private var pendingContinuousScrollTarget = -1
+    private var pendingContinuousScrollXTarget = -1
+    // Compensación de scroll por cambios de alto asíncronos de páginas que
+    // quedan por encima del viewport (se aplica tras el layout, sin saltos).
+    private var pendingContinuousScrollDeltaY = 0
 
     // Lector EPUB: se muestra en un WebView y se navega por capítulos del
     // spine. lastPage se reutiliza como capítulo recordado.
@@ -186,6 +201,10 @@ class MainActivity : Activity() {
 
     // Último modo pantalla completa aplicado a las barras del sistema.
     private var isFullscreenApplied: Boolean = false
+
+    // Inset inferior real de la barra de navegación (Android 15+): lo mide el
+    // listener de mainRoot y la barra del lector lo usa como margen inferior.
+    private var navigationBarInsetPx = 0
 
     // Biblioteca (estado EMPTY): lista, vacio centrado, busqueda y escaneo.
     private lateinit var libraryList: ListView
@@ -262,49 +281,83 @@ class MainActivity : Activity() {
         continuousHScroll = findViewById(R.id.continuousHScroll)
         continuousScroll = findViewById(R.id.continuousScroll)
         continuousPages = findViewById(R.id.continuousPages)
+        // El pinch en vivo escala continuousPages con scaleX/scaleY sin
+        // re-layout: hay que dejar dibujar el contenido escalado fuera de los
+        // límites de la tira (los ScrollView lo recortarían por defecto).
+        continuousHScroll.clipChildren = false
+        continuousHScroll.clipToPadding = false
+        continuousScroll.clipChildren = false
+        continuousScroll.clipToPadding = false
+        continuousPages.clipChildren = false
+        continuousPages.clipToPadding = false
         continuousScroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
             onContinuousScroll(scrollY)
         }
-        // El scroll pendiente del zoom se aplica cuando la tira ya está
-        // medida con los altos nuevos; antes se recortaría contra el alto
-        // viejo y la posición de lectura se perdería.
+        // Los scrolls pendientes del zoom (y la compensación por altos
+        // asíncronos) se aplican cuando la tira ya está medida con los altos
+        // nuevos; antes se recortarían contra el alto viejo.
         continuousPages.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            val target = pendingContinuousScrollTarget
-            if (target >= 0) {
+            val delta = pendingContinuousScrollDeltaY
+            if (delta != 0) {
+                pendingContinuousScrollDeltaY = 0
+                if (!continuousScaleDetector.isInProgress && !continuousLayoutLocked) {
+                    continuousScroll.scrollTo(0, continuousScroll.scrollY + delta)
+                }
+            }
+            val targetY = pendingContinuousScrollTarget
+            val targetX = pendingContinuousScrollXTarget
+            if (targetY >= 0 || targetX >= 0) {
                 pendingContinuousScrollTarget = -1
-                continuousScroll.scrollTo(0, target)
+                pendingContinuousScrollXTarget = -1
+                if (targetX >= 0) continuousHScroll.scrollTo(targetX, 0)
+                if (targetY >= 0) continuousScroll.scrollTo(0, targetY)
+            }
+            if (continuousZoomConsolidating) {
+                finishContinuousZoomConsolidation()
             }
         }
         continuousScaleDetector = ScaleGestureDetector(
             this,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
-                    // Guardar el ancla de la posición de lectura: durante el
-                    // pinch los altos escalan proporcionalmente al ancho.
-                    continuousZoomStartScrollY = continuousScroll.scrollY
-                    continuousZoomStartWidth = continuousContentWidth
-                    continuousZoomFocusY = detector.focusY
+                    if (continuousViews.isEmpty() || continuousContentWidth <= 0) return false
+                    // Geometría actual sin transformaciones: ancla del pinch
+                    // en el punto de los dedos (vertical y horizontal).
+                    resetContinuousLiveTransform()
+                    continuousPinchBaseZoom = continuousZoom.coerceAtLeast(0.01f)
+                    continuousPinchBaseWidth = continuousContentWidth
+                    continuousPinchStartX = detector.focusX
+                    continuousPinchStartY = detector.focusY
+                    continuousPinchCurrentX = detector.focusX
+                    continuousPinchCurrentY = detector.focusY
+                    val pagesLoc = IntArray(2)
+                    continuousPages.getLocationInWindow(pagesLoc)
+                    val hLoc = IntArray(2)
+                    continuousHScroll.getLocationInWindow(hLoc)
+                    val scrollLoc = IntArray(2)
+                    continuousScroll.getLocationInWindow(scrollLoc)
+                    continuousPinchPagesLeft = (pagesLoc[0] - hLoc[0]).toFloat()
+                    continuousPinchScrollTop = (scrollLoc[1] - hLoc[1]).toFloat()
+                    continuousPinchPivotX = detector.focusX - continuousPinchPagesLeft
+                    continuousPinchPivotY = detector.focusY - (pagesLoc[1] - hLoc[1])
+                    continuousPinchAnchorY = continuousPinchPivotY
+                    continuousLayoutLocked = true
                     return true
                 }
 
                 override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    if (!continuousLayoutLocked || continuousViews.isEmpty()) return true
                     val newZoom = (continuousZoom * detector.scaleFactor)
                         .coerceIn(MIN_CONTINUOUS_ZOOM, MAX_CONTINUOUS_ZOOM)
-                    if (Math.abs(newZoom - continuousZoom) > 0.01f) {
+                    if (Math.abs(newZoom - continuousZoom) > 0.0005f) {
                         continuousZoom = newZoom
-                        scheduleContinuousZoom()
                     }
+                    applyContinuousLiveTransform(detector.focusX, detector.focusY)
                     return true
                 }
 
                 override fun onScaleEnd(detector: ScaleGestureDetector) {
-                    // Aplicar el último zoom y recargar nítido al nuevo ancho
-                    // sin borrar lo visible (las páginas se sustituyen cuando
-                    // llega cada render nuevo). Los altos se normalizan al
-                    // aspecto conocido: durante el pinch no se tocaron.
-                    applyContinuousZoom()
-                    reapplyContinuousHeights()
-                    rerenderContinuousWindow()
+                    endContinuousPinch()
                 }
             }
         )
@@ -368,7 +421,8 @@ class MainActivity : Activity() {
             val baseFabBottomMargin = fabLayoutParams.bottomMargin
             rootView.setOnApplyWindowInsetsListener { _, insets ->
                 val topInset = insets.systemWindowInsetTop
-                val bottomInset = insets.systemWindowInsetBottom
+                val bottomInset = insets.getInsets(WindowInsets.Type.navigationBars()).bottom
+                navigationBarInsetPx = bottomInset
                 emptyLayout.setPaddingRelative(
                     baseEmptyPadding[0],
                     baseEmptyPadding[1] + topInset,
@@ -377,6 +431,7 @@ class MainActivity : Activity() {
                 )
                 fabLayoutParams.bottomMargin = baseFabBottomMargin + bottomInset
                 libraryAddButton.layoutParams = fabLayoutParams
+                updateBottomBarInset()
                 insets
             }
         }
@@ -421,14 +476,17 @@ class MainActivity : Activity() {
         }
 
         // La altura real de la barra puede cambiar (medida, indicador en dos
-        // líneas...): al cambiar, reaplicar el inset exacto en PdfPageView.
-        // Aquí no se toca la visibilidad (eso lo hace applyControlsVisibility),
-        // así no hay bucle entre visibilidad, layout e inset.
+        // líneas...) o su margen inferior (inset de navegación en Android 15+):
+        // al cambiar, reaplicar el inset exacto en PdfPageView. Aquí no se toca
+        // la visibilidad (eso lo hace applyControlsVisibility), así no hay
+        // bucle entre visibilidad, layout e inset.
         bottomBar.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
             val insetPx = if (state == State.READING && controlsVisible &&
                 bottomBar.visibility == View.VISIBLE
             ) {
-                bottom - top
+                val barMargin =
+                    (bottomBar.layoutParams as? FrameLayout.LayoutParams)?.bottomMargin ?: 0
+                (bottom - top) + barMargin
             } else {
                 0
             }
@@ -451,6 +509,19 @@ class MainActivity : Activity() {
         setState(State.EMPTY)
         rebuildLibraryItems()
         refreshLibrary()
+
+        // Intento entrante ("Abrir con..."): abrir el documento solicitado.
+        // Solo en la creación inicial para no reabrirlo al rotar o al recrear
+        // la actividad por cambio de tema/acento.
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
     }
 
     // ------------------------------------------------------------------
@@ -578,8 +649,61 @@ class MainActivity : Activity() {
     }
 
     // ------------------------------------------------------------------
-    // Apertura de documentos (SAF)
+    // Apertura de documentos (SAF e intents externos)
     // ------------------------------------------------------------------
+
+    /**
+     * Abre un documento recibido desde otra app (ACTION_VIEW, "Abrir con..."):
+     * el explorador de archivos entrega un content:// (o file://) con permiso
+     * temporal de lectura. Si el permiso es persistible se toma para que el
+     * documento siga disponible en Recientes; si no, se abre igualmente en
+     * esta sesión. El formato se decide en openDocument por el nombre, así
+     * que si el proveedor no da extensión se deduce del MIME.
+     */
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        if (state == State.LOADING) return
+        val uri = intent.data ?: return
+        if ((intent.flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) != 0) {
+            takePersistablePermission(uri)
+        }
+        val displayName = resolveIncomingDocumentName(uri)
+        // Si ya había un documento abierto (onNewIntent), cerrarlo antes para
+        // no mezclar el estado del lector (EPUB/PDF/CBZ) con el nuevo.
+        if (state == State.READING || state == State.ERROR) {
+            closeDocument()
+        }
+        openDocument(
+            uri = uri,
+            restorePage = 0,
+            restoreZoom = Prefs.DEFAULT_ZOOM,
+            isAutomaticReopen = false,
+            displayName = displayName
+        )
+    }
+
+    /**
+     * Nombre con extensión reconocible para que openDocument distinga PDF,
+     * CBZ y EPUB aunque el proveedor dé un MIME genérico (zip/octet-stream)
+     * o un nombre sin extensión.
+     */
+    private fun resolveIncomingDocumentName(uri: Uri): String {
+        val base = queryDisplayName(uri)?.trim()?.ifEmpty { null }
+            ?: uri.lastPathSegment?.trim()?.ifEmpty { null }
+            ?: uri.toString()
+        val lower = base.lowercase(java.util.Locale.ROOT)
+        val hasKnownExtension = lower.endsWith(".pdf") ||
+            lower.endsWith(".cbz") ||
+            lower.endsWith(".epub")
+        if (hasKnownExtension) return base
+        val suffix = when (contentResolver.getType(uri)?.lowercase(java.util.Locale.ROOT)) {
+            "application/pdf" -> ".pdf"
+            "application/epub+zip" -> ".epub"
+            "application/vnd.comicbook+zip", "application/x-cbz" -> ".cbz"
+            else -> return base
+        }
+        return base + suffix
+    }
 
     private fun launchPdfPicker() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -1931,6 +2055,7 @@ class MainActivity : Activity() {
         continuousHScroll.visibility = if (continuous) View.VISIBLE else View.GONE
         pageView.visibility = if (continuous || epub) View.GONE else View.VISIBLE
         if (!continuous) {
+            resetContinuousZoomState()
             continuousPages.removeAllViews()
             continuousViews.clear()
             continuousPending.clear()
@@ -1946,6 +2071,7 @@ class MainActivity : Activity() {
      * saltar al recargar). Mantiene la página actual en pantalla.
      */
     private fun buildContinuousPages() {
+        resetContinuousZoomState()
         continuousPages.removeAllViews()
         continuousViews.clear()
         continuousPending.clear()
@@ -1995,9 +2121,10 @@ class MainActivity : Activity() {
     /** Sigue la página visible al hacer scroll y mantiene cargada la ventana. */
     private fun onContinuousScroll(scrollY: Int) {
         if (state != State.READING || !isContinuousMode()) return
-        // Durante el pinch la tira se reescala sola: el scroll que dispara el
-        // layout no debe cambiar la página actual ni pedir renders (temblor).
-        if (continuousScaleDetector.isInProgress || continuousZoomApplyPosted) return
+        // Durante el pinch/consolidación la tira se reescala y se recoloca:
+        // el scroll que dispara el layout no debe cambiar la página actual ni
+        // pedir renders (temblor).
+        if (continuousScaleDetector.isInProgress || continuousLayoutLocked) return
         var firstVisible = 0
         for (i in continuousViews.indices) {
             if (continuousViews[i].bottom >= scrollY) {
@@ -2043,9 +2170,10 @@ class MainActivity : Activity() {
      */
     private fun requestNextContinuousPage() {
         if (continuousInFlight >= 0) return
-        // Durante el pinch no se piden renders: sus alturas cambiarían la
-        // tira bajo el dedo. Al soltar, rerenderContinuousWindow los relanza.
-        if (continuousScaleDetector.isInProgress) return
+        // Durante el pinch/consolidación no se piden renders: sus alturas
+        // cambiarían la tira bajo el dedo. Al soltar, rerenderContinuousWindow
+        // los relanza y finishContinuousZoomConsolidation reanuda la cola.
+        if (continuousScaleDetector.isInProgress || continuousLayoutLocked) return
         while (continuousPending.isNotEmpty()) {
             val index = continuousPending.removeFirst()
             if (!controller.isOpen || index < 0 || index >= controller.pageCount) continue
@@ -2070,28 +2198,171 @@ class MainActivity : Activity() {
         image.setImageBitmap(bitmap)
         val aspect = bitmap.height.toFloat() / bitmap.width.toFloat()
         continuousAspects[index] = aspect
-        // Durante el pinch no se toca el alto: cambiaría el contenido bajo el
-        // dedo (choques con la página vecina). Se normaliza al soltar.
-        if (continuousScaleDetector.isInProgress) return
+        // Durante el pinch/consolidación no se toca el alto: cambiaría el
+        // contenido bajo el dedo (choques con la página vecina). Al soltar se
+        // normalizan las alturas al aspecto conocido.
+        if (continuousScaleDetector.isInProgress || continuousLayoutLocked) return
         val params = image.layoutParams
         val oldHeight = params.height
         val newHeight = (continuousContentWidth * aspect).toInt().coerceAtLeast(1)
+        if (Math.abs(newHeight - oldHeight) < 2) return
+        // Si la página medida queda por encima del viewport actual, su cambio
+        // de alto desplaza todo lo visible: compensar el scroll en el próximo
+        // layout (sin saltos y con la geometría nueva ya aplicada).
+        val aboveViewport = image.top < continuousScroll.scrollY
         params.height = newHeight
         image.layoutParams = params
-        // Si la página cargada queda por encima de la visible, su cambio de
-        // alto desplazaría el contenido: compensar el scroll para no saltar.
-        if (index < currentPage && newHeight != oldHeight) {
-            continuousScroll.scrollTo(0, continuousScroll.scrollY + (newHeight - oldHeight))
+        if (aboveViewport) {
+            pendingContinuousScrollDeltaY += newHeight - oldHeight
+        }
+    }
+
+    /** Quita la transformación temporal del pinch en vivo. */
+    private fun resetContinuousLiveTransform() {
+        if (!::continuousPages.isInitialized) return
+        continuousPages.scaleX = 1f
+        continuousPages.scaleY = 1f
+        continuousPages.translationX = 0f
+        continuousPages.translationY = 0f
+        continuousPages.pivotX = 0f
+        continuousPages.pivotY = 0f
+    }
+
+    /** Reinicia todo el estado del pinch (al reconstruir o salir del continuo). */
+    private fun resetContinuousZoomState() {
+        resetContinuousLiveTransform()
+        continuousLayoutLocked = false
+        continuousZoomConsolidating = false
+        continuousPinchBaseZoom = 1f
+        continuousPinchBaseWidth = 0
+        pendingContinuousScrollTarget = -1
+        pendingContinuousScrollXTarget = -1
+        pendingContinuousScrollDeltaY = 0
+    }
+
+    /**
+     * Zoom en vivo sin re-layout: escala continuousPages alrededor del punto
+     * inicial de los dedos y la traslada para que ese punto siga al foco
+     * actual. No escribe layoutParams ni pide layout: un solo frame fluido.
+     */
+    private fun applyContinuousLiveTransform(focusX: Float, focusY: Float) {
+        continuousPinchCurrentX = focusX
+        continuousPinchCurrentY = focusY
+        if (!::continuousPages.isInitialized) return
+        val s = (continuousZoom / continuousPinchBaseZoom).coerceAtLeast(0.01f)
+        continuousPages.pivotX = continuousPinchPivotX
+        continuousPages.pivotY = continuousPinchPivotY
+        continuousPages.scaleX = s
+        continuousPages.scaleY = s
+        continuousPages.translationX = focusX - continuousPinchStartX
+        continuousPages.translationY = focusY - continuousPinchStartY
+    }
+
+    /**
+     * Al soltar el pinch: quitar la transformación temporal y consolidar UNA
+     * vez el ancho/altos reales, conservando bajo los dedos el mismo punto
+     * de la tira (en horizontal y en vertical).
+     */
+    private fun endContinuousPinch() {
+        if (!continuousLayoutLocked) return
+        resetContinuousLiveTransform()
+        val zoomChanged = Math.abs(continuousZoom - continuousPinchBaseZoom) > 0.0005f
+        if (!zoomChanged || continuousViews.isEmpty() ||
+            state != State.READING || !isContinuousMode()
+        ) {
+            pendingContinuousScrollTarget = -1
+            pendingContinuousScrollXTarget = -1
+            pendingContinuousScrollDeltaY = 0
+            continuousLayoutLocked = false
+            continuousZoomConsolidating = false
+            return
+        }
+        val oldWidth = continuousPinchBaseWidth.coerceAtLeast(1)
+        val newWidth = continuousStripWidth()
+        if (newWidth == continuousContentWidth) {
+            // El redondeo no cambió el ancho: no hay layout nuevo que aplicar.
+            pendingContinuousScrollTarget = -1
+            pendingContinuousScrollXTarget = -1
+            continuousLayoutLocked = false
+            continuousZoomConsolidating = false
+            return
+        }
+        val newAnchorY = continuousAnchorYForWidth(continuousPinchAnchorY, newWidth)
+        val viewport = resources.displayMetrics.widthPixels
+        val p0 = continuousPinchStartX - continuousPinchPagesLeft
+        val ratio = newWidth.toFloat() / oldWidth
+        val desiredLeft = continuousPinchCurrentX - ratio * p0
+        val targetX = if (newWidth >= viewport) {
+            Math.round(-desiredLeft).coerceIn(0, (newWidth - viewport).coerceAtLeast(0))
+        } else {
+            0
+        }
+        val focusViewportY = continuousPinchCurrentY - continuousPinchScrollTop
+        val targetY = Math.round(continuousPages.top + newAnchorY - focusViewportY)
+            .coerceAtLeast(0)
+        pendingContinuousScrollTarget = targetY
+        pendingContinuousScrollXTarget = targetX
+        continuousZoomConsolidating = true
+        applyContinuousZoomLayout()
+        // El listener de layout de continuousPages aplica los scrolls
+        // pendientes y llama a finishContinuousZoomConsolidation(); este
+        // respaldo evita que el lock quede tomado si no hubiera layout.
+        continuousPages.postDelayed({
+            if (continuousZoomConsolidating) finishContinuousZoomConsolidation()
+        }, 64L)
+    }
+
+    private fun finishContinuousZoomConsolidation() {
+        if (!continuousZoomConsolidating) return
+        continuousZoomConsolidating = false
+        continuousLayoutLocked = false
+        if (state == State.READING && isContinuousMode()) {
+            // La página visible y la cola de renders se calculan ya con la
+            // posición consolidada (el scroll aplicado con el lock activo no
+            // actualizó currentPage). La ventana visible se marca obsoleta
+            // aquí, ya con la página correcta, para re-renderizar nítida.
+            onContinuousScroll(continuousScroll.scrollY)
+            rerenderContinuousWindow()
+            requestNextContinuousPage()
         }
     }
 
     /**
-     * Aplica el zoom de la tira continua: ensancha el ScrollView y todas las
-     * páginas, escala sus altos según el aspecto conocido y conserva la
-     * posición relativa de lectura (anclada al inicio del pinch, para que
-     * las llamadas encadenadas no compongan el desplazamiento).
+     * Posición Y (relativa a continuousPages) que ocupará en la nueva
+     * geometría el punto que estaba en [anchorLocalY] con el ancho viejo:
+     * localiza página y fracción dentro de ella y las traslada al alto nuevo.
      */
-    private fun applyContinuousZoom() {
+    private fun continuousAnchorYForWidth(anchorLocalY: Float, newWidth: Int): Float {
+        if (continuousViews.isEmpty()) return 0f
+        var newBase = continuousPages.paddingTop.toFloat()
+        for (i in continuousViews.indices) {
+            val image = continuousViews[i]
+            val oldTop = image.top.toFloat()
+            val oldHeight = image.height.toFloat()
+            val aspect = continuousAspects.getOrElse(i) { 0f }
+                .takeIf { it > 0f } ?: DEFAULT_PAGE_ASPECT
+            val newHeight = (newWidth * aspect).toInt().coerceAtLeast(1).toFloat()
+            val margin = ((image.layoutParams as? LinearLayout.LayoutParams)?.bottomMargin ?: 0)
+                .toFloat()
+            if (anchorLocalY < oldTop + oldHeight || i == continuousViews.lastIndex) {
+                val frac = if (oldHeight > 0f) {
+                    ((anchorLocalY - oldTop) / oldHeight).coerceIn(0f, 1f)
+                } else {
+                    0f
+                }
+                return newBase + frac * newHeight
+            }
+            newBase += newHeight + margin
+        }
+        return newBase
+    }
+
+    /**
+     * Aplica la geometría del zoom a la tira: ensancha el ScrollView y todas
+     * las páginas y escala sus altos según el aspecto conocido. Solo se llama
+     * al consolidar el pinch (no por frame).
+     */
+    private fun applyContinuousZoomLayout() {
         if (continuousViews.isEmpty()) return
         val oldWidth = continuousContentWidth
         val width = continuousStripWidth()
@@ -2106,7 +2377,7 @@ class MainActivity : Activity() {
         applyContinuousStripGravity(width)
         for (i in continuousViews.indices) {
             val image = continuousViews[i]
-            val aspect = continuousAspects.getOrElse(i) { DEFAULT_PAGE_ASPECT }
+            val aspect = continuousAspects.getOrElse(i) { 0f }
                 .takeIf { it > 0f } ?: DEFAULT_PAGE_ASPECT
             image.layoutParams = image.layoutParams.apply {
                 this.width = width
@@ -2114,25 +2385,6 @@ class MainActivity : Activity() {
             }
         }
         continuousScroll.requestLayout()
-        if (continuousZoomStartWidth > 0) {
-            // Mantener bajo los dedos lo que se está mirando: el alto total
-            // escala con el ancho, así que la posición del foco se recupera
-            // con una regla de tres (absoluta, sin componerse entre frames).
-            val ratio = width.toFloat() / continuousZoomStartWidth
-            pendingContinuousScrollTarget =
-                ((continuousZoomStartScrollY + continuousZoomFocusY) * ratio -
-                    continuousZoomFocusY).toInt().coerceAtLeast(0)
-        }
-    }
-
-    /** Coalesce los eventos de pinch (varios por frame) en un solo reescalado. */
-    private fun scheduleContinuousZoom() {
-        if (continuousZoomApplyPosted) return
-        continuousZoomApplyPosted = true
-        continuousHScroll.postOnAnimation {
-            continuousZoomApplyPosted = false
-            applyContinuousZoom()
-        }
     }
 
     /**
@@ -2150,27 +2402,6 @@ class MainActivity : Activity() {
             continuousStale.add(i)
         }
         ensureContinuousWindow(currentPage)
-    }
-
-    /**
-     * Reajusta los altos de todas las páginas al aspecto conocido y al ancho
-     * actual. Durante el pinch los altos no se actualizan (ver
-     * [applyContinuousBitmap]); esto los deja coherentes al soltar.
-     */
-    private fun reapplyContinuousHeights() {
-        if (continuousViews.isEmpty()) return
-        val width = continuousContentWidth
-        for (i in continuousViews.indices) {
-            val aspect = continuousAspects.getOrElse(i) { DEFAULT_PAGE_ASPECT }
-                .takeIf { it > 0f } ?: DEFAULT_PAGE_ASPECT
-            val image = continuousViews[i]
-            val params = image.layoutParams
-            val expected = (width * aspect).toInt().coerceAtLeast(1)
-            if (params.height != expected) {
-                params.height = expected
-                image.layoutParams = params
-            }
-        }
     }
 
     /** Ancho de la tira: el de la pantalla por el zoom (sin tope de render). */
@@ -2562,17 +2793,22 @@ class MainActivity : Activity() {
 
     /**
      * Muestra la barra solo si estamos en READING y [controlsVisible], y pasa
-     * a [PdfPageView] la altura de la barra como inset inferior (0 si no se
-     * ve), para que la página se ajuste por encima de ella. Si la barra aún
-     * no está medida se usa una altura estimada y el OnLayoutChangeListener
-     * de la barra corrige el valor exacto en cuanto se mide.
+     * a [PdfPageView] la altura de la barra más su margen inferior como inset
+     * (0 si no se ve), para que la página se ajuste por encima de ella. El
+     * margen es el inset real de navegación en Android 15+ (ver
+     * [updateBottomBarInset]); en Android < 15 es 0 porque el sistema ya
+     * encaja la ventana. Si la barra aún no está medida se usa una altura
+     * estimada y el OnLayoutChangeListener de la barra corrige el valor
+     * exacto en cuanto se mide.
      */
     private fun applyControlsVisibility() {
         val showBar = state == State.READING && controlsVisible
         bottomBar.visibility = if (showBar) View.VISIBLE else View.GONE
 
         val insetPx = if (showBar) {
-            if (bottomBar.height > 0) bottomBar.height else bottomBarFallbackHeightPx()
+            val barHeight = if (bottomBar.height > 0) bottomBar.height else bottomBarFallbackHeightPx()
+            val barMargin = (bottomBar.layoutParams as? FrameLayout.LayoutParams)?.bottomMargin ?: 0
+            barHeight + barMargin
         } else {
             0
         }
@@ -2703,25 +2939,35 @@ class MainActivity : Activity() {
                 View.SYSTEM_UI_FLAG_VISIBLE
             }
         }
-        // Sin inmersivo, la ventana puede extenderse bajo la barra de
-        // navegación del sistema: subir la barra del lector ese alto para
-        // que sus botones sigan siendo pulsables.
-        if (::bottomBar.isInitialized) {
-            val params = bottomBar.layoutParams as? FrameLayout.LayoutParams
-            if (params != null) {
-                val navInset = if (wantFullscreen) 0 else navigationBarHeightPx()
-                if (params.bottomMargin != navInset) {
-                    params.bottomMargin = navInset
-                    bottomBar.layoutParams = params
-                }
-            }
-        }
+        // Sin inmersivo, desde Android 15 la ventana se dibuja bajo la barra
+        // de navegación: se le da a la barra del lector el inset real medido
+        // para que sus botones sigan siendo pulsables. En Android < 15 el
+        // sistema ya encaja la ventana y el margen queda en 0 (hueco doble).
+        updateBottomBarInset()
     }
 
-    /** Alto de la barra de navegación del sistema (0 si no se puede saber). */
-    private fun navigationBarHeightPx(): Int {
-        val id = resources.getIdentifier("navigation_bar_height", "dimen", "android")
-        return if (id > 0) resources.getDimensionPixelSize(id) else 0
+    /**
+     * Aplica el inset inferior real a la barra del lector: 0 en Android < 15
+     * (el sistema ya encaja la ventana) y, en Android 15+ con edge-to-edge,
+     * el alto real de la barra de navegación mientras no estemos en inmersivo.
+     */
+    private fun updateBottomBarInset() {
+        if (!::bottomBar.isInitialized) return
+        val params = bottomBar.layoutParams as? FrameLayout.LayoutParams ?: return
+        val wantFullscreen = state == State.READING && prefs.fullscreenReading
+        val inset = if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM &&
+            !wantFullscreen
+        ) {
+            navigationBarInsetPx
+        } else {
+            0
+        }
+        if (params.bottomMargin != inset) {
+            params.bottomMargin = inset
+            bottomBar.layoutParams = params
+            if (state == State.READING) applyControlsVisibility()
+        }
     }
 
     // Modo de ajuste guardado en Prefs, convertido al enum de la vista.

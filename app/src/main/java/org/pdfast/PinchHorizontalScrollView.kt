@@ -22,7 +22,30 @@ class PinchHorizontalScrollView @JvmOverloads constructor(
 
     var scaleDetector: ScaleGestureDetector? = null
 
+    // Último evento entregado al detector: onInterceptTouchEvent y onTouchEvent
+    // pueden recibir el MISMO MotionEvent al empezar la intercepción; si se
+    // alimenta dos veces, el ScaleGestureDetector duplica ese scaleFactor y
+    // causa un salto al iniciar el pinch.
+    private var lastFedTime = Long.MIN_VALUE
+    private var lastFedAction = -1
+    private var lastFedPointers = 0
+
     private fun feed(event: MotionEvent) {
+        val action = event.actionMasked
+        if (action == MotionEvent.ACTION_DOWN) {
+            lastFedTime = Long.MIN_VALUE
+            lastFedAction = -1
+            lastFedPointers = 0
+        }
+        val pointers = event.pointerCount
+        if (event.eventTime == lastFedTime && action == lastFedAction &&
+            pointers == lastFedPointers
+        ) {
+            return
+        }
+        lastFedTime = event.eventTime
+        lastFedAction = action
+        lastFedPointers = pointers
         scaleDetector?.onTouchEvent(event)
     }
 
